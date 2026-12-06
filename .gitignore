@@ -1,0 +1,13 @@
+node_modules/
+dist/
+cdk.out/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+coverage/
+.tmp/
+
+# Demo target: a local-only test fixture, never committed (installed standalone, not in the workspace)
+demo-target/

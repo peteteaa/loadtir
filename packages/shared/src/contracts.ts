@@ -1,0 +1,133 @@
+/**
+ * Payloads that cross a process boundary: Step Functions state input/output, direct
+ * Lambda-to-Lambda invokes (out-of-VPC → in-VPC), and the S3 key layout. Both sides
+ * import these types, so a change here shows up as a type error on both.
+ */
+import type { Plan, TargetKind } from "./plan";
+import type { StepStats } from "./histogram";
+
+export type TestStatus = "planning" | "plan_ready" | "plan_failed";
+export type RunStatus = "queued" | "running" | "merging" | "reporting" | "completed" | "failed";
+export const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ["queued", "running", "merging", "reporting"];
+
+/**
+ * The signed-in user, from the Cognito authorizer claims. There are no roles (testing phase,
+ * PLAN.md change 6). Users only ever see their own rows.
+ */
+export interface Caller {
+  sub: string;
+  email: string | null;
+}
+
+/** Error shape a Step Functions Catch puts at its ResultPath. */
+export interface SfnError {
+  Error: string;
+  Cause: string;
+}
+
+/** Result of an in-VPC data Lambda invoked directly by an out-of-VPC one. */
+export type DataResult<T> = ({ ok: true } & T) | { ok: false; status: 400 | 403 | 404 | 409 | 429; error: string };
+
+// ---- Create test: create-test (no VPC) → tests-insert (VPC) → StartExecution(planning) ----
+
+export interface TestsInsertRequest {
+  caller: Caller;
+  targetId: string;
+  goal: string;
+}
+export type TestsInsertResponse = DataResult<{ planning: PlanningInput }>;
+
+// ---- Planning state machine. Execution name = testId. ----
+
+export interface PlanningInput {
+  testId: string;
+  goal: string;
+  target: {
+    id: string;
+    kind: TargetKind;
+    baseUrl: string;
+    specUrl: string | null;
+  };
+}
+
+/** discovery → ResultPath $.discovery */
+export interface DiscoveryResult {
+  discoveryKey: string;
+  endpointCount: number;
+}
+
+/** planner → ResultPath $.planner */
+export interface PlannerResult {
+  plan: Plan;
+  attempts: number;
+}
+
+/** save-plan input is the whole state. */
+export type SavePlanInput = PlanningInput & { discovery: DiscoveryResult; planner: PlannerResult };
+
+/** mark-plan-failed: Catch with ResultPath $.error. Also invoked by create-test if StartExecution fails. */
+export interface MarkPlanFailedInput {
+  testId: string;
+  error: SfnError;
+}
+
+// ---- Approve and run: approve-run (no VPC) → runs-create (VPC) → StartExecution(run) ----
+
+export interface RunsCreateRequest {
+  caller: Caller;
+  testId: string;
+}
+export type RunsCreateResponse = DataResult<{ run: RunInput }>;
+
+// ---- Run state machine. Execution name = runId. ----
+
+export interface RunInput {
+  runId: string;
+}
+
+export interface ShardTask {
+  index: number;
+  /** Presigned GET for the rendered script. */
+  scriptUrl: string;
+  /** Presigned PUT for the shard's ShardSummary. */
+  summaryUrl: string;
+}
+
+/** render-script → ResultPath $.render. The Map state iterates over `shards`. */
+export interface RenderResult {
+  durationSec: number;
+  shards: ShardTask[];
+}
+
+/** merge → ResultPath $.merge */
+export interface MergeResult {
+  steps: Array<StepStats & { stepId: string; label: string }>;
+  totals: { requests: number; errors: number; errorRate: number; rps: number };
+  /** Shards whose summary was missing or invalid. A run with any is marked failed. */
+  missingShards: number[];
+}
+
+/** reporter → ResultPath $.report. Its Catch continues with $.report = { error }. */
+export type ReportResult = { reportMd: string } | { error: SfnError };
+
+/** mark-complete input is the whole state. */
+export type MarkCompleteInput = RunInput & { render: RenderResult; merge: MergeResult; report?: ReportResult };
+
+/** cleanup: Catch with ResultPath $.error. Also invoked by approve-run if StartExecution fails. */
+export interface CleanupInput {
+  runId: string;
+  error: SfnError;
+}
+
+// ---- S3 layout (data bucket). runs/ has a 30-day lifecycle rule. ----
+
+export const s3Keys = {
+  discovery: (testId: string) => `discovery/${testId}.json`,
+  script: (runId: string) => `runs/${runId}/script.js`,
+  shardSummary: (runId: string, index: number) => `runs/${runId}/shard-${index}.json`,
+};
+
+/** Step Functions timeout for a run, and the presigned URL lifetime that must outlast it. */
+export function runTimeoutSec(planDurationSec: number): number {
+  return planDurationSec + 600;
+}

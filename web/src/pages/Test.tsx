@@ -1,0 +1,254 @@
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import type { TestDetailDto } from "@lt/shared/api";
+import { CAPS, peakRps, stepLabel, totalDurationSec, validatePlan, type Plan } from "@lt/shared/plan";
+import { api, ApiRequestError, toErrorInfo } from "../api";
+import { starterPlan } from "../api/plans";
+import { RpsChart } from "../components/charts";
+import { ConfirmDialog, ErrorBox, ErrorList, RunBadge, Spinner, TestBadge } from "../components/ui";
+import { trafficShares } from "../lib/chart";
+import { formatDateTime, formatDuration } from "../lib/format";
+import { useAsync } from "../lib/useAsync";
+
+export function TestPage() {
+  const { id = "" } = useParams();
+  const { data: test, error, loading, reload } = useAsync(() => api.getTest(id), [id]);
+
+  const status = test?.status;
+  useEffect(() => {
+    if (status !== "planning") return;
+    const t = setInterval(reload, 2000);
+    return () => clearInterval(t);
+  }, [status, reload]);
+
+  if (error && !test) {
+    return (
+      <>
+        <ErrorBox error={error} title="Could not load test" />
+        <div className="row">
+          <button onClick={reload}>Retry</button>
+          <Link to="/">Back to tests</Link>
+        </div>
+      </>
+    );
+  }
+  if (!test) return loading ? <Spinner label="Loading test…" /> : null;
+  return <TestView test={test} reload={reload} />;
+}
+
+function TestView({ test, reload }: { test: TestDetailDto; reload: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<{ message: string; details: string[] } | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [runError, setRunError] = useState<{ message: string; details: string[] } | null>(null);
+  const navigate = useNavigate();
+
+  const parsed = useMemo(() => {
+    if (!editing) return null;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch (e) {
+      return { ok: false as const, errors: [`JSON syntax error: ${(e as Error).message}`] };
+    }
+    return validatePlan(value, { targetKind: test.target.kind });
+  }, [editing, text, test.target.kind]);
+
+  function startEdit(plan: Plan) {
+    setText(JSON.stringify(plan, null, 2));
+    setSaveError(null);
+    setEditing(true);
+  }
+
+  async function save() {
+    if (!parsed?.ok) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await api.updatePlan(test.id, parsed.plan);
+      setEditing(false);
+      reload();
+    } catch (e) {
+      setSaveError(toErrorInfo(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function approve() {
+    setApproving(true);
+    setRunError(null);
+    try {
+      const run = await api.createRun(test.id);
+      navigate(`/runs/${run.id}`);
+    } catch (e) {
+      setRunError(toErrorInfo(e));
+      setConfirm(false);
+      setApproving(false);
+      if (e instanceof ApiRequestError && e.status === 404) reload();
+    }
+  }
+
+  const plan = test.plan;
+  return (
+    <>
+      <div className="row between">
+        <h1 style={{ margin: 0 }}>Plan review</h1>
+        <TestBadge status={test.status} />
+      </div>
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <div className="muted small">Goal · {test.target.name} ({test.target.kind === "rest" ? "REST" : "MCP"}) · {formatDateTime(test.createdAt)}</div>
+        <p style={{ margin: ".4rem 0 0", overflowWrap: "anywhere" }}>{test.goal}</p>
+      </div>
+
+      {test.status === "planning" && (
+        <div className="card empty"><Spinner label="AI is drafting a plan…" /><p className="small">This usually takes a few seconds. The page updates by itself.</p></div>
+      )}
+
+      {test.status === "plan_failed" && !editing && (
+        <div className="card stack">
+          <div className="alert error" role="alert"><strong>Planning failed.</strong> {test.planError}</div>
+          <div><button className="primary" onClick={() => startEdit(starterPlan(test.target.kind))}>Write the plan by hand</button></div>
+        </div>
+      )}
+
+      <ErrorBox error={runError} title="Could not start the run" />
+
+      {plan && !editing && (
+        <>
+          <PlanSummary plan={plan} source={test.planSource} />
+          <div className="row" style={{ marginBottom: "1rem" }}>
+            <button className="primary" onClick={() => setConfirm(true)}>Approve and run</button>
+            <button onClick={() => startEdit(plan)}>Edit plan</button>
+          </div>
+        </>
+      )}
+
+      {editing && (
+        <div className="card stack">
+          <h2>Edit plan</h2>
+          <div>
+            <label htmlFor="plan-json">Plan JSON</label>
+            <textarea id="plan-json" className="code" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} aria-invalid={parsed?.ok === false} />
+          </div>
+          {parsed?.ok === false && <ErrorList title={`${parsed.errors.length} problem${parsed.errors.length === 1 ? "" : "s"} in the plan`} errors={parsed.errors} />}
+          {parsed?.ok && <div className="alert info">Plan is valid: peak {peakRps(parsed.plan)} rps for {formatDuration(totalDurationSec(parsed.plan))}.</div>}
+          <ErrorBox error={saveError} title="The server rejected the plan" />
+          <div className="row">
+            <button className="primary" disabled={!parsed?.ok || saving} onClick={save}>{saving ? "Saving…" : "Save plan"}</button>
+            <button disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div className="card">
+        <h2>Runs</h2>
+        {test.runs.length === 0 ? (
+          <p className="muted">No runs yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Status</th><th>Created</th><th /></tr></thead>
+              <tbody>
+                {test.runs.map((r) => (
+                  <tr key={r.id}>
+                    <td><RunBadge status={r.status} /></td>
+                    <td>{formatDateTime(r.createdAt)}</td>
+                    <td><Link to={`/runs/${r.id}`}>View run</Link></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {confirm && plan && (
+        <ConfirmDialog title="Approve and run?" confirmLabel="Start run" busy={approving} onConfirm={approve} onCancel={() => setConfirm(false)}>
+          <p>This sends real traffic to <strong>{hostOf(test.target.baseUrl)}</strong>.</p>
+          <ul>
+            <li>Peak load: <strong>{peakRps(plan)} rps</strong></li>
+            <li>Total duration: <strong>{formatDuration(totalDurationSec(plan))}</strong></li>
+          </ul>
+          <p className="small muted">Only run load tests against APIs you own or have permission to test.</p>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+function PlanSummary({ plan, source }: { plan: Plan; source: "ai" | "user" | null }) {
+  const shares = trafficShares(plan.steps.map((s) => s.weight));
+  return (
+    <div className="card stack">
+      <div className="row between">
+        <h2 style={{ margin: 0 }}>{plan.title}</h2>
+        <span className={`badge ${source === "ai" ? "info" : "neutral"}`}>{source === "ai" ? "AI" : "Edited"}</span>
+      </div>
+      <div className="tiles" style={{ marginBottom: 0 }}>
+        <Stat label="Peak rps" value={String(peakRps(plan))} />
+        <Stat label="Total duration" value={formatDuration(totalDurationSec(plan))} />
+        <Stat label={`Max VUs (cap ${CAPS.maxVUs})`} value={String(plan.load.maxVUs)} />
+        <Stat label="Shards" value={String(plan.shards)} />
+      </div>
+      <div>
+        <h3>Target request rate</h3>
+        <RpsChart plan={plan} />
+      </div>
+      <div>
+        <h3>Steps</h3>
+        <div className="table-wrap">
+          <table className="mid">
+            <thead><tr><th>Request</th><th>Name</th><th className="num">Share of traffic</th></tr></thead>
+            <tbody>
+              {plan.steps.map((s, i) => (
+                <tr key={s.id}>
+                  <td className="mono nowrap">{stepLabel(s)}</td>
+                  <td className="muted">{s.id}</td>
+                  <td className="num">{shares[i]!.toFixed(shares[i]! % 1 === 0 ? 0 : 1)}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <h3>Thresholds</h3>
+        {plan.thresholds && (plan.thresholds.p95Ms !== undefined || plan.thresholds.maxErrorRate !== undefined) ? (
+          <ul style={{ margin: 0 }}>
+            {plan.thresholds.p95Ms !== undefined && <li>p95 latency at most {plan.thresholds.p95Ms} ms</li>}
+            {plan.thresholds.maxErrorRate !== undefined && <li>Error rate at most {plan.thresholds.maxErrorRate * 100}%</li>}
+          </ul>
+        ) : (
+          <p className="muted" style={{ margin: 0 }}>None set.</p>
+        )}
+      </div>
+      {plan.notes && (
+        <div>
+          <h3>Notes</h3>
+          <p style={{ margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{plan.notes}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="tile">
+      <div className="v">{value}</div>
+      <div className="l">{label}</div>
+    </div>
+  );
+}

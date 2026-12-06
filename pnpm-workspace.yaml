@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+  - services
+  - web
+  - infra
+onlyBuiltDependencies:
+  - esbuild
+  - embedded-postgres
+  - '@embedded-postgres/darwin-arm64'
