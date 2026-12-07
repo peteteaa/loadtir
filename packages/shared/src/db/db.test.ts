@@ -4,7 +4,7 @@ import { BUCKET_COUNT, mergeShards, stepStats, type ShardSummary } from "../hist
 import { CAPS, stepLabel, type Plan } from "../plan";
 import { startTestDb, type TestDb } from "./testing";
 import { createTarget, deleteTarget, getTarget, listTargets } from "./targets";
-import { getTest, insertTest, listTests, markPlanFailed, savePlan, updatePlan } from "./tests";
+import { deleteTest, getTest, insertTest, listTests, markPlanFailed, savePlan, updatePlan } from "./tests";
 import {
   completeRun,
   createRun,
@@ -111,6 +111,28 @@ describe("targets", () => {
 });
 
 describe("tests", () => {
+  it("deleteTest: removes the test and its runs; 404 for others' and bad ids; 409 with an active run", async () => {
+    const { testId } = await readyTest();
+    await expect(deleteTest(db.pool, bob, testId)).rejects.toMatchObject({ status: 404 });
+    await expect(deleteTest(db.pool, alice, "not-a-uuid")).rejects.toMatchObject({ status: 404 });
+    await expect(deleteTest(db.pool, alice, NO_SUCH_ID)).rejects.toMatchObject({ status: 404 });
+    const { run } = await createRun(db.pool, alice, testId);
+    await expect(deleteTest(db.pool, alice, testId)).rejects.toMatchObject({ status: 409 });
+    await failRun(db.pool, run.id, "stopped");
+    await deleteTest(db.pool, alice, testId);
+    const { rows } = await db.pool.query("select (select count(*) from tests)::int8 t, (select count(*) from runs)::int8 r");
+    expect(rows[0]).toEqual({ t: 0, r: 0 });
+    expect((await listTargets(db.pool, alice)).length).toBe(1);
+  });
+
+  it("deleteTest: a planning test is deletable and late save-plan / mark-plan-failed no-op", async () => {
+    const target = await createTarget(db.pool, alice, restTarget);
+    const { test } = await insertTest(db.pool, alice, target.id, "goal");
+    await deleteTest(db.pool, alice, test.id);
+    expect(await savePlan(db.pool, test.id, restPlan(), null)).toBe(false);
+    expect(await markPlanFailed(db.pool, test.id, "late")).toBe(false);
+  });
+
   it("inserts in planning and returns the planning input built from the stored target", async () => {
     const target = await createTarget(db.pool, alice, restTarget);
     const { test, planning } = await insertTest(db.pool, alice, target.id, "goal");
@@ -235,7 +257,7 @@ describe("runs: state machine lifecycle", () => {
     const { run } = await createRun(db.pool, alice, testId);
 
     const render = await getRunForRender(db.pool, run.id);
-    expect(render).toMatchObject({ status: "queued", target: { kind: "rest", baseUrl: restTarget.baseUrl } });
+    expect(render).toMatchObject({ status: "queued", goal: expect.any(String), target: { kind: "rest", baseUrl: restTarget.baseUrl } });
 
     await setRunStatus(db.pool, run.id, "running");
     const started = (await getRun(db.pool, alice, run.id)).startedAt;

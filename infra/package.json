@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "synth": "cdk synth --quiet",
+    "export:manual": "tsx scripts/export-manual.ts",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc -p tsconfig.json"
   },

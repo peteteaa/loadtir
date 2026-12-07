@@ -11,6 +11,7 @@
  *   GET    /tests                 → ListTestsResponse
  *   POST   /tests                 CreateTestBody → TestSummaryDto              202   starts AI planning
  *   GET    /tests/{id}            → TestDetailDto
+ *   DELETE /tests/{id}            → (empty)                                    204   409 if a run is active
  *   PUT    /tests/{id}/plan       UpdatePlanBody → TestDetailDto                     409 while planning
  *   POST   /tests/{id}/runs       → RunSummaryDto                              202   409 / 429 on caps
  *   GET    /runs/{id}             → RunDetailDto
@@ -36,7 +37,7 @@ export interface TargetDto {
   kind: TargetKind;
   /** REST: the API's base URL, which every plan path is appended to. MCP: the MCP endpoint. */
   baseUrl: string;
-  /** REST only: where the OpenAPI document lives. */
+  /** REST only: where the OpenAPI document lives. Null: discovery looks for it at the usual paths. */
   specUrl: string | null;
   createdAt: string;
 }
@@ -133,6 +134,28 @@ export interface RunResultsDto {
   bucketBoundsMs: number[];
 }
 
+// ---- Runtime config for the SPA ----
+
+/**
+ * Served as /config.json next to index.html. The Web stack writes it at deploy time from the
+ * Auth and Api stacks' outputs, so one SPA build works in any environment. When the file is
+ * missing (local dev), the SPA falls back to its VITE_* variables.
+ */
+export interface WebRuntimeConfig {
+  /** API Gateway base URL (or the custom domain), no trailing slash. */
+  apiUrl: string;
+  /** null → the SPA's mock auth (local dev only). */
+  auth: {
+    /** Cognito managed login base URL, e.g. https://lt-auth-123.auth.us-east-1.amazoncognito.com */
+    domain: string;
+    clientId: string;
+    /** Whether to offer "Continue with Google" (the Google IdP is configured on the pool). */
+    googleEnabled: boolean;
+  } | null;
+  /** Cloudflare Turnstile site key. */
+  turnstileSiteKey: string | null;
+}
+
 // ---- Input validation shared by the SPA form and the API ----
 
 export const LIMITS = { targetName: 100, goal: 2000, url: 2048 } as const;
@@ -218,7 +241,9 @@ export function validateCreateTarget(body: unknown): Validated<Required<CreateTa
   const baseUrl = checkUrl("baseUrl", b.baseUrl, errors);
   let specUrl: string | null = null;
   if (kind === "rest") {
-    specUrl = checkUrl("specUrl", b.specUrl, errors);
+    // Optional: when blank, discovery looks for the spec at the usual paths on the base URL.
+    const blank = b.specUrl == null || (typeof b.specUrl === "string" && b.specUrl.trim() === "");
+    if (!blank) specUrl = checkUrl("specUrl", b.specUrl, errors);
   } else if (b.specUrl != null && b.specUrl !== "") {
     errors.push("specUrl: only REST targets have an OpenAPI spec");
   }

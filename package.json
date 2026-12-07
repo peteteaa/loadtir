@@ -7,6 +7,9 @@
   },
   "scripts": {
     "test": "pnpm -r --if-present test",
+    "deploy": "pnpm --filter @lt/web build && pnpm --filter @lt/infra exec cdk deploy --all",
+    "deploy:web": "pnpm --filter @lt/web build && pnpm --filter @lt/infra exec cdk deploy LtWeb",
+    "destroy": "pnpm --filter @lt/infra exec cdk destroy --all",
     "typecheck": "pnpm -r --if-present typecheck"
   },
   "devDependencies": {

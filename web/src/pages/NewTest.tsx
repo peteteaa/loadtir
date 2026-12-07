@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { validateGoal } from "@lt/shared/api";
 import { api, toErrorInfo } from "../api";
-import { Turnstile, TURNSTILE_SITE_KEY } from "../components/Turnstile";
+import { Turnstile, getTurnstileSiteKey } from "../components/Turnstile";
 import { Empty, ErrorBox, ErrorList, Spinner } from "../components/ui";
 import { useAsync } from "../lib/useAsync";
 
@@ -18,7 +18,7 @@ export function NewTestPage() {
   const { data, error, loading, reload } = useAsync(() => api.listTargets(), []);
   const [picked, setPicked] = useState<string | null>(params.get("target"));
   const [goal, setGoal] = useState("");
-  const [token, setToken] = useState<string | null>(TURNSTILE_SITE_KEY ? null : "mock-token");
+  const [token, setToken] = useState<string | null>(getTurnstileSiteKey() ? null : "mock-token");
   const [errors, setErrors] = useState<string[]>([]);
   const [serverError, setServerError] = useState<{ message: string; details: string[] } | null>(null);
   const [busy, setBusy] = useState(false);

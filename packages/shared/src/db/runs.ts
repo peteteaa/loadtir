@@ -89,16 +89,16 @@ export async function createRun(pool: Pool, caller: Caller, testId: string): Pro
 export async function getRunForRender(
   db: Queryable,
   runId: string,
-): Promise<{ status: RunStatus; plan: Plan; target: { kind: TargetKind; baseUrl: string } }> {
-  const { rows } = await db.query<{ status: RunStatus; plan: Plan; kind: TargetKind; base_url: string }>(
-    `select r.status, r.plan, g.kind, g.base_url
+): Promise<{ status: RunStatus; plan: Plan; goal: string; target: { kind: TargetKind; baseUrl: string } }> {
+  const { rows } = await db.query<{ status: RunStatus; plan: Plan; goal: string; kind: TargetKind; base_url: string }>(
+    `select r.status, r.plan, t.goal, g.kind, g.base_url
      from runs r join tests t on t.id = r.test_id join targets g on g.id = t.target_id
      where r.id = $1`,
     [runId],
   );
   const r = rows[0];
   if (!r) throw notFound("Run");
-  return { status: r.status, plan: r.plan, target: { kind: r.kind, baseUrl: r.base_url } };
+  return { status: r.status, plan: r.plan, goal: r.goal, target: { kind: r.kind, baseUrl: r.base_url } };
 }
 
 // Each forward move also accepts the status it moves to, so a retried state is a no-op.

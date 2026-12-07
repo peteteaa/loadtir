@@ -1,0 +1,22 @@
+{
+  "LEARNER_LAB": "false",
+  "ACCOUNT_ID": "123456789012",
+  "DOMAIN": "example.com",
+  "DATA_BUCKET": "lt-data-123456789012",
+  "DB_HOST": "lt-db.xxxxxxxx.us-east-1.rds.amazonaws.com",
+  "DB_PORT": "5432",
+  "DB_NAME": "loadtester",
+  "DB_USER": "lt_admin",
+  "PUBLIC_SUBNET_1": "subnet-aaaaaaaa",
+  "PUBLIC_SUBNET_2": "subnet-bbbbbbbb",
+  "PRIVATE_SUBNET_1": "subnet-cccccccc",
+  "PRIVATE_SUBNET_2": "subnet-dddddddd",
+  "K6_SG_ID": "sg-0123456789abcdef0",
+  "LAMBDA_SG_ID": "sg-0123456789abcdef1",
+  "USER_POOL_ID": "us-east-1_XXXXXXXXX",
+  "USER_POOL_ARN": "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_XXXXXXXXX",
+  "COGNITO_DOMAIN": "https://lt-auth-123456789012.auth.us-east-1.amazoncognito.com",
+  "COGNITO_CLIENT_ID": "xxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "API_URL": "https://api.example.com",
+  "TURNSTILE_SITE_KEY": "0x4AAAAAAAxxxxxxxxxxxxxx"
+}

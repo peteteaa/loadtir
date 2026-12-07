@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { getConfig } from "../config";
 
 interface TurnstileApi {
   render(el: HTMLElement, opts: Record<string, unknown>): string;
@@ -29,22 +30,23 @@ function loadScript(): Promise<void> {
   return loading;
 }
 
-export const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY;
+export const getTurnstileSiteKey = () => getConfig().turnstileSiteKey;
 
 /** Renders the widget explicitly. Calls onToken(null) when the token expires or errors. */
 export function Turnstile({ onToken, onError }: { onToken: (t: string | null) => void; onError: (m: string) => void }) {
   const box = useRef<HTMLDivElement>(null);
   const cb = useRef({ onToken, onError });
   cb.current = { onToken, onError };
+  const siteKey = getTurnstileSiteKey();
   useEffect(() => {
-    if (!TURNSTILE_SITE_KEY) return;
+    if (!siteKey) return;
     let id: string | null = null;
     let cancelled = false;
     loadScript().then(
       () => {
         if (cancelled || !box.current || !window.turnstile) return;
         id = window.turnstile.render(box.current, {
-          sitekey: TURNSTILE_SITE_KEY,
+          sitekey: siteKey,
           callback: (t: string) => cb.current.onToken(t),
           "expired-callback": () => cb.current.onToken(null),
           "error-callback": () => {
@@ -59,7 +61,7 @@ export function Turnstile({ onToken, onError }: { onToken: (t: string | null) =>
       cancelled = true;
       if (id && window.turnstile) window.turnstile.remove(id);
     };
-  }, []);
-  if (!TURNSTILE_SITE_KEY) return null;
+  }, [siteKey]);
+  if (!siteKey) return null;
   return <div ref={box} />;
 }

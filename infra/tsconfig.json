@@ -1,1 +1,1 @@
-{ "extends": "../tsconfig.base.json", "include": ["bin", "lib", "test"] }
+{ "extends": "../tsconfig.base.json", "include": ["bin", "lib", "test", "scripts"] }

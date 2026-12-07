@@ -14,6 +14,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { lookup } from "node:dns/promises";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUCKET_COUNT, bucketIndex, type ShardSummary } from "@lt/shared/histogram";
@@ -61,10 +62,10 @@ function exactQuantile(sorted: number[], q: number): number {
   return sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)]!;
 }
 
-async function runShards(plan: Plan, baseUrl: string, kind: "rest" | "mcp") {
+async function runShards(plan: Plan, baseUrl: string, kind: "rest" | "mcp", allowPrivateNetworks = true) {
   const dir = mkdtempSync(join(tmpdir(), "lt-k6-"));
   const script = join(dir, "script.js");
-  writeFileSync(script, renderScript(plan, { kind, baseUrl }, { allowPrivateNetworks: true }).script);
+  writeFileSync(script, renderScript(plan, { kind, baseUrl }, { allowPrivateNetworks }).script);
   await Promise.all(
     Array.from({ length: plan.shards }, (_, i) =>
       run(
@@ -84,6 +85,13 @@ async function runShards(plan: Plan, baseUrl: string, kind: "rest" | "mcp") {
 }
 
 /** The checks that prove the counters and the merge lose nothing. */
+function expectReasonsSumToErrors(result: { steps: Array<{ stepId: string; errors: number; errorReasons?: Record<string, number | undefined> }> }) {
+  for (const s of result.steps) {
+    const sum = Object.values(s.errorReasons ?? {}).reduce<number>((a, n) => a + (n ?? 0), 0);
+    expect(sum, `error reasons for ${s.stepId}`).toBe(s.errors);
+  }
+}
+
 function expectHistogramsMatchRaw(plan: Plan, summaries: ShardSummary[], raw: RawPoint[]) {
   const { counts, result } = mergeRun(plan, summaries);
   expect(result.missingShards).toEqual([]);
@@ -158,6 +166,7 @@ describe.skipIf(!hasK6 || !hasDemo)("k6 against the demo target", () => {
       expect(stats.errors, `errors for ${step.id}`).toBe(wireErrors);
       expect(stats.errors).toBe(0);
     }
+    expectReasonsSumToErrors(result);
 
     // Arrivals: (10+40)/2·4 + 40·8 = 420, split across both shards.
     expect(result.totals.requests).toBeGreaterThan(420 * 0.9);
@@ -186,6 +195,7 @@ describe.skipIf(!hasK6 || !hasDemo)("k6 against the demo target", () => {
     const { summaries, raw } = await runShards(plan, `${urls[i]!}/mcp`, "mcp");
     const result = expectHistogramsMatchRaw(plan, summaries, raw);
     for (const s of result.steps) expect(s.errors, `errors for ${s.stepId}`).toBe(0);
+    expectReasonsSumToErrors(result);
     // (5+15)/2·6 + 15·4 = 120 tool calls; session setup requests are tagged separately.
     expect(result.totals.requests).toBeGreaterThan(120 * 0.88);
     expect(result.totals.requests).toBeLessThan(120 * 1.12);
@@ -193,5 +203,32 @@ describe.skipIf(!hasK6 || !hasDemo)("k6 against the demo target", () => {
     expect(initialize.length).toBeGreaterThan(0);
     expect(initialize.length).toBeLessThanOrEqual(summaries[0]!.k6.vusMax);
     expect(initialize.every((p) => p.status === "200")).toBe(true);
+  }, 120_000);
+
+  it("refuses a public hostname that resolves to a private address (DNS rebinding)", async (ctx) => {
+    // 127.0.0.1.nip.io is public DNS for 127.0.0.1, where the demo target really is listening.
+    // It passes the static host check, so only k6's IP blocklist can stop it.
+    const host = "127.0.0.1.nip.io";
+    const resolved = await lookup(host).catch(() => null);
+    if (resolved?.address !== "127.0.0.1") return ctx.skip();
+    const port = new URL(urls[0]!).port;
+    const plan: Plan = {
+      version: 1,
+      title: "Rebinding check",
+      targetKind: "rest",
+      shards: 1,
+      load: { startRps: 5, stages: [{ durationSec: 3, targetRps: 5 }], maxVUs: 5 },
+      steps: [{ id: "list", kind: "http", method: "GET", path: "/products", weight: 1 }],
+    };
+    const blocked = mergeRun(plan, (await runShards(plan, `http://${host}:${port}`, "rest", false)).summaries).result;
+    expect(blocked.totals.requests).toBeGreaterThan(0);
+    expect(blocked.totals.errors).toBe(blocked.totals.requests);
+    expectReasonsSumToErrors(blocked);
+    for (const st of blocked.steps) expect(st.errorReasons).toEqual(st.errors ? { blocked: st.errors } : {});
+    // Control: the same target with the blocklist off succeeds, so the failures above are the
+    // blocklist's doing, not a connectivity problem.
+    const open = mergeRun(plan, (await runShards(plan, `http://${host}:${port}`, "rest", true)).summaries).result;
+    expect(open.totals.requests).toBeGreaterThan(0);
+    expect(open.totals.errors).toBe(0);
   }, 120_000);
 });

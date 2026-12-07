@@ -1,17 +1,9 @@
-export interface AuthUser {
-  sub: string;
-  email: string;
-}
+import { getConfig } from "../config";
+import { cognitoAuth } from "./cognito";
+import type { Auth, AuthUser } from "./types";
 
-export interface Auth {
-  getUser(): AuthUser | null;
-  signIn(): Promise<void>;
-  signUp(): Promise<void>;
-  signOut(): Promise<void>;
-  getIdToken(): Promise<string>;
-  /** Subscribe to sign-in/out changes. Returns unsubscribe. */
-  subscribe(fn: () => void): () => void;
-}
+export type { Auth, AuthUser } from "./types";
+export { SESSION_EXPIRED, SessionExpiredError } from "./types";
 
 const KEY = "lt.mockUser";
 const listeners = new Set<() => void>();
@@ -42,6 +34,17 @@ function mockAuth(): Auth {
       localStorage.removeItem(KEY);
       emit();
     },
+    googleEnabled: false,
+    async signInWithGoogle() {
+      set(demo);
+    },
+    async handleCallback() {
+      return "/";
+    },
+    clearSession() {
+      localStorage.removeItem(KEY);
+      emit();
+    },
     async getIdToken() {
       return "mock-id-token";
     },
@@ -52,7 +55,27 @@ function mockAuth(): Auth {
   };
 }
 
-// TODO(phase 3): when VITE_AUTH === "cognito", return an implementation backed by the Cognito
-// managed login (PKCE redirect flow). signIn/signUp redirect to the hosted UI; getIdToken returns a
-// fresh ID token (refreshing if needed). Keep this interface unchanged.
-export const auth: Auth = mockAuth();
+let impl: Auth | null = null;
+function current(): Auth {
+  if (!impl) {
+    const c = getConfig().auth;
+    impl = c.mode === "cognito" ? cognitoAuth(c) : mockAuth();
+  }
+  return impl;
+}
+
+/** Delegates to the implementation chosen by the runtime config (created on first use, after initConfig). */
+export const auth: Auth = {
+  get googleEnabled() {
+    return current().googleEnabled;
+  },
+  getUser: () => current().getUser(),
+  signIn: () => current().signIn(),
+  signUp: () => current().signUp(),
+  signInWithGoogle: () => current().signInWithGoogle(),
+  signOut: () => current().signOut(),
+  getIdToken: (o) => current().getIdToken(o),
+  handleCallback: (s) => current().handleCallback(s),
+  clearSession: () => current().clearSession(),
+  subscribe: (fn) => current().subscribe(fn),
+};

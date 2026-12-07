@@ -101,6 +101,13 @@
     "@aws-cdk/s3-notifications:addS3TrustKeyPolicyForSnsSubscriptions": true,
     "domain": "example.com",
     "alertEmail": "",
+    "googleClientId": "",
+    "googleClientSecretName": "",
+    "geminiSecretName": "",
+    "geminiModel": "",
+    "turnstileSecretName": "",
+    "turnstileSiteKey": "",
+    "authDomainPrefix": "",
     "@aws-cdk/core:stackRelativeExports": true
   }
 }

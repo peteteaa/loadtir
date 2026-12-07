@@ -37,6 +37,9 @@ export interface LtFunctionProps {
 
 /** Node 22 on arm64, bundled locally with esbuild, two-week logs, DB env when in the VPC. */
 export class LtFunction extends NodejsFunction {
+  /** The `entry` prop, e.g. "api/targets.ts" (used by scripts/export-manual.ts). */
+  readonly entry: string;
+
   constructor(scope: Construct, id: string, props: LtFunctionProps) {
     const vpcEnv: Record<string, string> = props.vpc
       ? {
@@ -77,5 +80,6 @@ export class LtFunction extends NodejsFunction {
         securityGroups: [props.vpc.securityGroup],
       }),
     });
+    this.entry = props.entry;
   }
 }

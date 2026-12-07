@@ -3,7 +3,7 @@
  * summaries from S3, calls mergeRun(), then saveResults().
  */
 import type { MergeResult } from "@lt/shared/contracts";
-import { BUCKET_COUNT, emptyCounts, mergeShards, stepStats, type ShardSummary, type StepCounts } from "@lt/shared/histogram";
+import { BUCKET_COUNT, emptyCounts, isErrorReason, mergeShards, stepStats, type ShardSummary, type StepCounts } from "@lt/shared/histogram";
 import { stepLabel, totalDurationSec, type Plan } from "@lt/shared/plan";
 
 const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
@@ -22,6 +22,11 @@ export function parseShardSummary(raw: unknown, shard: number, stepIds: Readonly
     const counts = c as Partial<StepCounts>;
     if (!isCount(counts.errors) || !Array.isArray(counts.buckets) || counts.buckets.length !== BUCKET_COUNT) return null;
     if (!counts.buckets.every(isCount)) return null;
+    if (counts.errorReasons !== undefined) {
+      const er = counts.errorReasons as unknown;
+      if (!er || typeof er !== "object" || Array.isArray(er)) return null;
+      for (const [k, n] of Object.entries(er)) if (!isErrorReason(k) || !isCount(n)) return null;
+    }
   }
   return s as ShardSummary;
 }

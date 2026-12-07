@@ -49,6 +49,15 @@ describe("renderScript", () => {
     expect(loads).toHaveLength(3);
   });
 
+  it("declares a counter per step and error reason, and the reason function", () => {
+    const { script } = renderScript(restPlan(), shop);
+    expect(script).toContain('new Counter("lt_er_" + s.id + "_" + reason)');
+    expect(script).toContain("function httpErrorReason(status, errorCode)");
+    expect(script).toContain('"http_401"');
+    expect(script).toContain('"mcp_tool_error"');
+    expect(script).toContain("errorReasons");
+  });
+
   it("refuses invalid plans, kind mismatches and private base URLs", () => {
     expect(() => renderScript(restPlan({ shards: 9 }), shop)).toThrow(/invalid plan/);
     expect(() => renderScript(restPlan(), { kind: "mcp", baseUrl: "https://m.example.com/mcp" })).toThrow(/invalid plan/);

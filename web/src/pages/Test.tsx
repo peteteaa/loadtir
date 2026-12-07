@@ -8,7 +8,9 @@ import { RpsChart } from "../components/charts";
 import { ConfirmDialog, ErrorBox, ErrorList, RunBadge, Spinner, TestBadge } from "../components/ui";
 import { trafficShares } from "../lib/chart";
 import { formatDateTime, formatDuration } from "../lib/format";
+import { startPolling } from "../lib/poll";
 import { useAsync } from "../lib/useAsync";
+import { addStepToPlanText, httpStepTemplate, isValidStepPath, mcpStepTemplate, takenIds } from "../lib/stepTemplate";
 
 export function TestPage() {
   const { id = "" } = useParams();
@@ -17,9 +19,14 @@ export function TestPage() {
   const status = test?.status;
   useEffect(() => {
     if (status !== "planning") return;
-    const t = setInterval(reload, 2000);
-    return () => clearInterval(t);
-  }, [status, reload]);
+    // Terminal statuses are plan_ready / plan_failed: stop polling and reload the page data once.
+    return startPolling(async () => {
+      const t = await api.getTest(id);
+      if (t.status === "planning") return { key: t.status };
+      reload();
+      return "stop";
+    });
+  }, [status, id, reload]);
 
   if (error && !test) {
     return (
@@ -44,7 +51,23 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
   const [confirm, setConfirm] = useState(false);
   const [approving, setApproving] = useState(false);
   const [runError, setRunError] = useState<{ message: string; details: string[] } | null>(null);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<{ message: string; details: string[] } | null>(null);
   const navigate = useNavigate();
+
+  async function confirmDelete() {
+    setDeleting(true);
+    try {
+      await api.deleteTest(test.id);
+      navigate("/");
+    } catch (e) {
+      setDeleteError(toErrorInfo(e));
+      setConfirmDel(false);
+      setDeleting(false);
+      if (e instanceof ApiRequestError && e.status === 404) reload();
+    }
+  }
 
   const parsed = useMemo(() => {
     if (!editing) return null;
@@ -97,8 +120,12 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
     <>
       <div className="row between">
         <h1 style={{ margin: 0 }}>Plan review</h1>
-        <TestBadge status={test.status} />
+        <div className="row">
+          <TestBadge status={test.status} />
+          <button className="danger" onClick={() => { setDeleteError(null); setConfirmDel(true); }}>Delete test</button>
+        </div>
       </div>
+      <ErrorBox error={deleteError} title="Could not delete test" />
       <div className="card" style={{ marginTop: "1rem" }}>
         <div className="muted small">Goal · {test.target.name} ({test.target.kind === "rest" ? "REST" : "MCP"}) · {formatDateTime(test.createdAt)}</div>
         <p style={{ margin: ".4rem 0 0", overflowWrap: "anywhere" }}>{test.goal}</p>
@@ -130,6 +157,7 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
       {editing && (
         <div className="card stack">
           <h2>Edit plan</h2>
+          <AddStep kind={test.target.kind} text={text} setText={setText} />
           <div>
             <label htmlFor="plan-json">Plan JSON</label>
             <textarea id="plan-json" className="code" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} aria-invalid={parsed?.ok === false} />
@@ -166,6 +194,12 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
         )}
       </div>
 
+      {confirmDel && (
+        <ConfirmDialog title="Delete test?" confirmLabel="Delete" danger busy={deleting} onConfirm={confirmDelete} onCancel={() => setConfirmDel(false)}>
+          <p>Delete this test and its {test.runs.length} run{test.runs.length === 1 ? "" : "s"}? Results are deleted too. This cannot be undone.</p>
+        </ConfirmDialog>
+      )}
+
       {confirm && plan && (
         <ConfirmDialog title="Approve and run?" confirmLabel="Start run" busy={approving} onConfirm={approve} onCancel={() => setConfirm(false)}>
           <p>This sends real traffic to <strong>{hostOf(test.target.baseUrl)}</strong>.</p>
@@ -177,6 +211,66 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
         </ConfirmDialog>
       )}
     </>
+  );
+}
+
+function AddStep({ kind, text, setText }: { kind: "rest" | "mcp"; text: string; setText: (t: string) => void }) {
+  const [method, setMethod] = useState("GET");
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const rest = kind === "rest";
+  const write = method === "POST" || method === "PUT" || method === "PATCH";
+
+  function add() {
+    const v = value.trim();
+    if (rest && !isValidStepPath(v)) return setError("Path must start with / and have no spaces, ? or #");
+    if (!rest && !v) return setError("Enter the tool name");
+    const taken = takenIds(text);
+    const r = addStepToPlanText(text, rest ? httpStepTemplate(method, v, taken) : mcpStepTemplate(v, taken));
+    if (!r.ok) return setError(r.error);
+    setError(null);
+    setText(r.text);
+    setValue("");
+  }
+
+  const errId = "add-step-error";
+  return (
+    <div className="stack" role="group" aria-labelledby="add-step-title">
+      <h3 id="add-step-title" style={{ margin: 0 }}>Add step</h3>
+      <div className="row" style={{ alignItems: "flex-end" }}>
+        {rest && (
+          <div>
+            <label htmlFor="add-step-method">Request type</label>
+            <select id="add-step-method" value={method} onChange={(e) => setMethod(e.target.value)}>
+              {["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => <option key={m}>{m}</option>)}
+            </select>
+          </div>
+        )}
+        <div style={{ flex: 1, minWidth: "12rem" }}>
+          <label htmlFor="add-step-value">{rest ? "Path" : "Tool name"}</label>
+          <input
+            id="add-step-value"
+            type="text"
+            value={value}
+            placeholder={rest ? "/api/pizza" : "search"}
+            aria-invalid={error !== null}
+            aria-describedby={error ? errId : undefined}
+            onChange={(e) => { setValue(e.target.value); setError(null); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }}
+          />
+        </div>
+        <button type="button" onClick={add}>Add step</button>
+      </div>
+      {error && <div id={errId} className="alert error" role="alert">{error}</div>}
+      {rest && method === "DELETE" && <div className="hint">DELETE removes data on the target. Only use it on test data.</div>}
+      {rest && (
+        <div className="hint">
+          {write
+            ? 'Fill in "body" with the JSON the endpoint expects, and "headers" if it needs auth (for example {"Authorization": "token …"}; use test tokens only — plans are stored as plain text). Add "expectStatus": [201] if success isn\'t 200–399.'
+            : 'Put query parameters in "query", for example {"page": "1"}.'}
+        </div>
+      )}
+    </div>
   );
 }
 

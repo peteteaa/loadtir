@@ -11,3 +11,6 @@ coverage/
 
 # Demo target: a local-only test fixture, never committed (installed standalone, not in the workspace)
 demo-target/
+
+# Manual-console config for infra/scripts/export-manual.ts (real account/resource ids)
+infra/manual.config.json

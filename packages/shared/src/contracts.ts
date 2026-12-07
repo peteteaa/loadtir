@@ -5,6 +5,7 @@
  */
 import type { Plan, TargetKind } from "./plan";
 import type { StepStats } from "./histogram";
+import type { RunSummaryDto, TestSummaryDto } from "./api";
 
 export type TestStatus = "planning" | "plan_ready" | "plan_failed";
 export type RunStatus = "queued" | "running" | "merging" | "reporting" | "completed" | "failed";
@@ -35,7 +36,8 @@ export interface TestsInsertRequest {
   targetId: string;
   goal: string;
 }
-export type TestsInsertResponse = DataResult<{ planning: PlanningInput }>;
+/** `test` is what create-test returns to the SPA (202); `planning` is the state machine input. */
+export type TestsInsertResponse = DataResult<{ test: TestSummaryDto; planning: PlanningInput }>;
 
 // ---- Planning state machine. Execution name = testId. ----
 
@@ -62,6 +64,9 @@ export interface PlannerResult {
   attempts: number;
 }
 
+/** planner input is the whole state after discovery. */
+export type PlannerInput = PlanningInput & { discovery: DiscoveryResult };
+
 /** save-plan input is the whole state. */
 export type SavePlanInput = PlanningInput & { discovery: DiscoveryResult; planner: PlannerResult };
 
@@ -77,7 +82,8 @@ export interface RunsCreateRequest {
   caller: Caller;
   testId: string;
 }
-export type RunsCreateResponse = DataResult<{ run: RunInput }>;
+/** `run` is what approve-run returns to the SPA (202); `input` is the run state machine input. */
+export type RunsCreateResponse = DataResult<{ run: RunSummaryDto; input: RunInput }>;
 
 // ---- Run state machine. Execution name = runId. ----
 
@@ -96,8 +102,16 @@ export interface ShardTask {
 /** render-script → ResultPath $.render. The Map state iterates over `shards`. */
 export interface RenderResult {
   durationSec: number;
+  /** runTimeoutSec(durationSec): each k6 task's timeout, and the presigned URLs' lifetime. */
+  timeoutSec: number;
+  /** The run's plan snapshot and the test's goal, carried for the reporter (which has no DB access). */
+  plan: Plan;
+  goal: string;
   shards: ShardTask[];
 }
+
+/** merge input is the whole state after the Map (whose own result is discarded). */
+export type MergeInput = RunInput & { render: RenderResult };
 
 /** merge → ResultPath $.merge */
 export interface MergeResult {
@@ -107,7 +121,13 @@ export interface MergeResult {
   missingShards: number[];
 }
 
-/** reporter → ResultPath $.report. Its Catch continues with $.report = { error }. */
+/** reporter input is the whole state after merge. */
+export type ReporterInput = MergeInput & { merge: MergeResult };
+
+/**
+ * reporter → ResultPath $.report. Its Catch puts the error at $.reportError and a Pass state
+ * reshapes it to $.report = { error }, so mark-complete always sees this union (or nothing).
+ */
 export type ReportResult = { reportMd: string } | { error: SfnError };
 
 /** mark-complete input is the whole state. */
@@ -131,3 +151,23 @@ export const s3Keys = {
 export function runTimeoutSec(planDurationSec: number): number {
   return planDurationSec + 600;
 }
+
+// ---- Dispatcher envelopes (lt-api, lt-engine, lt-ai) ----
+
+/** Direct invoke of lt-api by create-test / approve-run. */
+export type ApiDataInvoke =
+  | { action: "tests-insert"; request: TestsInsertRequest }
+  | { action: "runs-create"; request: RunsCreateRequest };
+/** lt-engine payload: from Step Functions, from the EventBridge backstops, and from create-test / approve-run. */
+export type EngineStep =
+  | { step: "render-script"; input: RunInput }
+  | { step: "merge-run"; input: MergeInput }
+  | { step: "mark-complete"; input: MarkCompleteInput }
+  | { step: "cleanup"; input: CleanupInput }
+  | { step: "save-plan"; input: SavePlanInput }
+  | { step: "mark-plan-failed"; input: MarkPlanFailedInput };
+/** lt-ai payload from Step Functions. */
+export type AiStep =
+  | { step: "discovery"; input: PlanningInput }
+  | { step: "planner"; input: PlannerInput }
+  | { step: "reporter"; input: ReporterInput };

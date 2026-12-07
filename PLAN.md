@@ -18,6 +18,8 @@ Tags: `[local]` can be built and verified on this laptop now · `[aws]` needs AW
 5. **Plan editor.** In the review screen the user can edit the plan JSON (validated against the schema) before approving. This lets the load engine work end to end in Phase 4, before the AI layer exists. It's real user input, not a stub.
 6. **No admin approval, open sign-up** (testing phase). There are no roles and no approval queue: anyone can sign up (email verified by Cognito) and a target is usable as soon as it's registered. What still limits use: the caps, 1 active run and 20 runs per user per day, Turnstile on test creation, and the Cloudflare rate-limit rule. The Pre sign-up trigger links a Google sign-in to an existing email/password user with the same email, so there are no duplicate accounts. Users only see their own targets, tests and runs.
 7. **The demo target needs a stable public URL.** Discovery (outside the VPC) and k6 must both reach it, and a Fargate task's public IP changes on every restart. See the open decisions.
+8. **AWS resources are created by hand in the console** (the user's choice). The CDK app stays as the written record. `pnpm --filter @lt/infra export:manual` turns it into console-ready artifacts in `dist/manual/`: one zip per Lambda, both state machine definitions, IAM policies, env vars per function, EventBridge rules and the SPA's `config.json`.
+9. **7 Lambdas, not 18** (fewer to create by hand). `lt-api` (in VPC) serves the targets, tests and runs routes plus the tests-insert / runs-create invokes; `lt-engine` (in VPC) runs every database step of both pipelines; `lt-ai` (no VPC) runs discovery, planner and reporter; create-test, approve-run, pre-signup and migrate stay separate. Each step keeps its own module and tests; a small dispatcher routes on `action` or `step` (`ApiDataInvoke`, `EngineStep`, `AiStep` in contracts.ts). The VPC split is unchanged. In Learner Lab every function runs as LabRole, so per-function roles were moot anyway.
 
 ## Architecture
 
@@ -95,34 +97,35 @@ Toolchain: Node 22 (`.nvmrc`; the machine default is 18, which is too old for Vi
 
 ### Phase 3: Auth
 - [ ] `[local]` Auth stack: user pool (email/password, open sign-up, email verification), app client (PKCE, no secret), managed login domain
-- [ ] `[local]` Pre sign-up trigger (link Google → existing email user)
+- [x] `[local]` Pre sign-up trigger (link Google → existing email user; links only when both the Google email and the existing account's email are verified; blocks an email/password sign-up that duplicates a Google user)
 - [ ] `[google]` Google IdP on the pool
 - [ ] `[local]` API stack: REST API + Cognito authorizer; handlers scope every query to the caller's `sub`
-- [ ] `[aws]` SPA sign-in via Amplify Auth; verify sign-up, sign-in, Google linking
+- [x] `[local]` SPA sign-in: Cognito managed login, OAuth code + PKCE written with fetch and Web Crypto (no Amplify dependency); refresh, revoke and logout; runtime `/config.json`
+- [ ] `[aws]` Verify sign-up, sign-in and Google linking against the real pool
 
 ### Phase 4: Load engine (no AI)
 - [x] `[local]` Plan JSON schema + ajv validator + caps (REST requests and MCP `tools/call`)
 - [x] `[local]` Demo target: REST + OpenAPI 3.1, MCP server (official SDK, streamable HTTP, SSE or JSON replies), slow endpoint that degrades under load; bundles to one file; Dockerfile written, not built
 - [x] `[local]` Renderer: plan → k6 script with bucket counters and handleSummary. URLs built from the target only and re-checked; redirects off; k6 IP blocklist for private/metadata ranges
 - [x] `[local]` Run the rendered script with real k6 against the local demo target; merge + percentiles tested on that real output (2 REST shards and MCP in both reply modes; merged buckets equal k6's raw timings bucket-for-bucket)
-- [ ] `[local]` Targets CRUD; tests (create, get, edit plan); runs (create, status, results)
-- [ ] `[local]` `[docker]` Runner image builds and runs locally against the demo target
+- [x] `[local]` Targets CRUD; tests (create, get, edit plan); runs (create, status, results): API handlers, create-test (Turnstile → tests-insert → StartExecution) and approve-run, plus render-script, merge, mark-complete and cleanup; in-process end-to-end test from run creation to results
+- [x] `[local]` `[docker]` Runner image builds and runs locally against the demo target (Alpine + curl + k6 2.4.0, arm64, 114 MB; two containers run shards and their summaries merge; failure path tested)
 - [ ] `[local]` Engine stack: ECR repo, ECS cluster, task def, run state machine with Catch + timeout
 - [ ] `[aws]` `[docker]` Push runner image; deploy Engine + Api + Demo
 - [ ] `[aws]` End to end: register demo target → hand-edited plan → run → results charts
 
 ### Phase 5: AI layer
-- [ ] `[local]` LLM wrapper: provider interface, Gemini default (structured output via response schema); live test skips when no key
-- [ ] `[local]` Discovery: OpenAPI fetch + normalize; MCP initialize + `tools/list`; output to S3 (verified live against the demo target)
-- [ ] `[gemini]` Planner: prompt, schema, validate, one retry with validation errors
-- [ ] `[local]` Planning state machine + save-plan / mark-plan-failed
-- [ ] `[gemini]` Reporter: merged stats + plan → markdown report (should flag the slow endpoint)
+- [x] `[local]` LLM wrapper: provider interface, Gemini default (structured output via `responseJsonSchema`, schema also in the prompt, always ajv-validated); live test skips when no key
+- [x] `[local]` Discovery: OpenAPI 3.x / Swagger 2.0 (JSON or YAML) fetch + normalize; MCP initialize + `tools/list`; output to S3 (verified live against the demo target, REST and MCP in both reply modes). SSRF-safe fetch checks every resolved address and every redirect hop
+- [ ] `[gemini]` Planner: prompt, schema, validate, one retry with validation errors (written and tested with a fake model; endpoints must exist in discovery; needs a live check with a key)
+- [x] `[local]` save-plan / mark-plan-failed handlers (user-safe error messages; the state machine itself is in the Engine stack item)
+- [ ] `[gemini]` Reporter: merged stats + plan → markdown report (written and tested with a fake model; needs a live check)
 - [ ] `[aws]` `[gemini]` End to end with AI: goal → plan → approve → run → report
 
 ### Phase 6: Polish
 - [ ] `[local]` Observability stack: dashboard (runs, Lambda errors/duration, RDS CPU/connections), alarms (SFN ExecutionsFailed, Lambda Errors, RDS storage) → SNS email
-- [ ] `[local]` Loading, empty and error states; run status polling backoff
-- [ ] `[local]` README: architecture diagram, setup, demo script, teardown
+- [x] `[local]` Loading, empty and error states; run status polling backoff (2 s ×1.5 to 15 s, resets on change, pauses while the tab is hidden)
+- [x] `[local]` README: architecture, setup, configuration, deploy, teardown
 - [ ] `[aws]` Cost check in Cost Explorer; scale demo target to 0 when not demoing
 
 ---

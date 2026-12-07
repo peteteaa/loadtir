@@ -42,6 +42,16 @@ describe("targets", () => {
     expect(e.status).toBe(400);
     expect(e.details.join(" ")).toMatch(/baseUrl/);
   });
+  it("REST spec URL is optional (blank means auto-discover) but still checked when given", async () => {
+    const { api } = setup();
+    const { specUrl: _omit, ...noSpec } = validTarget;
+    for (const body of [noSpec, { ...validTarget, specUrl: null }, { ...validTarget, specUrl: "" }, { ...validTarget, specUrl: "   " }]) {
+      expect((await api.createTarget(body)).specUrl).toBeNull();
+    }
+    const e = await rejects(api.createTarget({ ...validTarget, specUrl: "http://10.0.0.1/openapi.json" }));
+    expect(e.details.join(" ")).toMatch(/specUrl/);
+    expect((await rejects(api.createTarget({ ...validTarget, specUrl: "not a url" }))).details.join(" ")).toMatch(/specUrl/);
+  });
   it("creates, normalizes and 404s unknown ids", async () => {
     const { api } = setup();
     const t = await api.createTarget(validTarget);
@@ -163,6 +173,20 @@ describe("runs", () => {
     expect((await rejects(api.getRun("nope"))).status).toBe(404);
     expect((await rejects(api.getRunResults("nope"))).status).toBe(404);
     expect((await rejects(api.getTest("nope"))).status).toBe(404);
+  });
+
+  it("DELETE test: 404 unknown, 409 while a run is active, then removes the test and its runs", async () => {
+    const { api, advance } = setup();
+    expect((await rejects(api.deleteTest("nope"))).status).toBe(404);
+    const run = await api.createRun("tst_ready");
+    const e = await rejects(api.deleteTest("tst_ready"));
+    expect(e.status).toBe(409);
+    expect(e.message).toBe("A run of this test is in progress; wait for it to finish");
+    advance(RUN_TIMELINE.reporting);
+    await api.deleteTest("tst_ready");
+    expect((await rejects(api.getTest("tst_ready"))).status).toBe(404);
+    expect((await rejects(api.getRun(run.id))).status).toBe(404);
+    expect((await api.listTests()).tests.some((t) => t.id === "tst_ready")).toBe(false);
   });
 
   it("DELETE target is 409 while a run is active", async () => {

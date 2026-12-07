@@ -57,11 +57,11 @@ describe("chart", () => {
 });
 
 describe("poll backoff", () => {
-  it("starts at 2s, x1.5, caps at 10s", () => {
-    const seq = [0, 1, 2, 3, 4, 5, 6, 7].map(nextPollDelay);
+  it("starts at 2s, x1.5, caps at 15s", () => {
+    const seq = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => nextPollDelay(i));
     expect(seq.slice(0, 3)).toEqual([2000, 3000, 4500]);
-    expect(seq[seq.length - 1]).toBe(10000);
-    expect(Math.max(...seq)).toBe(10000);
+    expect(seq[seq.length - 1]).toBe(15000);
+    expect(Math.max(...seq)).toBe(15000);
   });
 });
 

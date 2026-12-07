@@ -16,17 +16,22 @@ export type Queryable = Pick<pg.Pool, "query">;
  * DB_SSL=disable is for local Postgres only.
  */
 export function dbConfigFromEnv(env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
-  const need = (k: string) => {
-    const v = env[k];
+  // Values are typed into the Lambda console by hand, so stray spaces happen. Trim everything
+  // except the password (a space there could be deliberate).
+  const need = (k: string, trim = true) => {
+    const raw = env[k];
+    const v = trim ? raw?.trim() : raw;
     if (!v) throw new Error(`missing env ${k}`);
     return v;
   };
+  const port = Number(env.DB_PORT?.trim() || 5432);
+  if (!Number.isInteger(port) || port <= 0) throw new Error(`invalid env DB_PORT`);
   return {
     host: need("DB_HOST"),
-    port: Number(env.DB_PORT ?? 5432),
+    port,
     database: need("DB_NAME"),
     user: need("DB_USER"),
-    password: need("DB_PASSWORD"),
+    password: need("DB_PASSWORD", false),
     ssl: env.DB_SSL === "disable" ? false : { rejectUnauthorized: true },
     // One Lambda container handles one request at a time.
     max: 2,

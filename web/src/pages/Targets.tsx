@@ -22,7 +22,7 @@ export function TargetsPage() {
   async function submit(e: FormEvent) {
     e.preventDefault();
     setServerError(null);
-    const body = { name, kind, baseUrl, specUrl: kind === "rest" ? specUrl : null };
+    const body = { name, kind, baseUrl, specUrl: kind === "rest" && specUrl.trim() ? specUrl : null };
     const v = validateCreateTarget(body);
     if (!v.ok) return setFormErrors(v.errors);
     setFormErrors([]);
@@ -107,8 +107,9 @@ export function TargetsPage() {
         </div>
         {kind === "rest" && (
           <div>
-            <label htmlFor="t-spec">OpenAPI spec URL</label>
-            <input id="t-spec" type="url" value={specUrl} onChange={(e) => setSpecUrl(e.target.value)} placeholder="https://api.example.com/openapi.json" />
+            <label htmlFor="t-spec">OpenAPI spec URL <span className="muted">(optional)</span></label>
+            <input id="t-spec" type="url" value={specUrl} onChange={(e) => setSpecUrl(e.target.value)} placeholder="https://api.example.com/openapi.json" aria-describedby="t-spec-hint" />
+            <div className="hint" id="t-spec-hint">Leave blank to look for it on the base URL at the usual paths, such as /openapi.json, /swagger.json and /v3/api-docs.</div>
           </div>
         )}
         <div><button className="primary" type="submit" disabled={busy}>{busy ? "Adding…" : "Add target"}</button></div>

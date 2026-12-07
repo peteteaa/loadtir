@@ -9,7 +9,7 @@ import { Histogram, PercentileChart } from "../components/charts";
 import { Markdown } from "../components/Markdown";
 import { ErrorBox, RunBadge, Spinner } from "../components/ui";
 import { formatDuration, formatInt, formatMs, formatPercent } from "../lib/format";
-import { nextPollDelay } from "../lib/poll";
+import { startPolling } from "../lib/poll";
 import { checkThresholds } from "../lib/thresholds";
 
 type Err = { message: string; details: string[] } | null;
@@ -27,26 +27,23 @@ export function RunPage() {
 
   useEffect(() => {
     let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let attempt = 0;
-    const tick = async () => {
+    const stop = startPolling(async () => {
       try {
         const r = await api.getRun(id);
-        if (!live) return;
+        if (!live) return "stop";
         setRun(r);
         setError(null);
-        if (isTerminal(r.status)) return;
+        return isTerminal(r.status) ? "stop" : { key: r.status };
       } catch (e) {
-        if (!live) return;
+        if (!live) return "stop";
         setError(toErrorInfo(e));
-        if (e instanceof ApiRequestError && e.status === 404) return;
+        if (e instanceof ApiRequestError && e.status === 404) return "stop";
+        throw e;
       }
-      timer = setTimeout(tick, nextPollDelay(attempt++));
-    };
-    void tick();
+    });
     return () => {
       live = false;
-      clearTimeout(timer);
+      stop();
     };
   }, [id, reloadKey]);
 

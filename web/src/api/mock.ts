@@ -320,6 +320,13 @@ export function createMockApi(opts: MockOptions = {}): Api {
       for (const tid of testIds) tests.delete(tid);
       targets.delete(id);
     },
+    async deleteTest(id) {
+      await delay();
+      if (!tests.has(id)) return fail(404, "Test not found");
+      if (hasActiveRun((r) => r.testId === id)) return fail(409, "A run of this test is in progress; wait for it to finish");
+      for (const [rid, r] of runs) if (r.testId === id) runs.delete(rid);
+      tests.delete(id);
+    },
     async listTests() {
       await delay();
       return { tests: [...tests.values()].sort((a, b) => b.createdAt - a.createdAt).map(testSummary) };

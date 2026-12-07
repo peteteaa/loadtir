@@ -1,6 +1,10 @@
 import { describe, it, expect } from "vitest";
 import {
   BUCKET_BOUNDS_MS,
+  ERROR_REASONS,
+  ERROR_REASON_LABELS,
+  httpErrorReason,
+  httpErrorReasonSource,
   bucketIndex,
   bucketIndexSource,
   percentile,
@@ -157,6 +161,48 @@ describe("stepStats", () => {
       p50Ms: null,
       p95Ms: null,
       p99Ms: null,
+      errorReasons: {},
     });
+  });
+});
+
+describe("httpErrorReason", () => {
+  it.each([
+    [0, 1050, "timeout"], [0, 1211, "timeout"], [0, 1212, "connection_refused"], [0, 1201, "connection_reset"],
+    [0, 1220, "connection_reset"], [0, 1110, "blocked"], [0, 1111, "blocked"], [0, 1100, "dns"], [0, 1101, "dns"],
+    [0, 1300, "tls"], [0, 1311, "tls"], [0, 0, "network_other"], [0, 1000, "network_other"], [0, 1400, "network_other"],
+    [400, 0, "http_400"], [401, 0, "http_401"], [403, 0, "http_403"], [404, 0, "http_404"], [405, 0, "http_405"],
+    [408, 0, "http_408"], [409, 0, "http_409"], [413, 0, "http_413"], [415, 0, "http_415"], [422, 0, "http_422"],
+    [429, 0, "http_429"], [418, 0, "http_4xx_other"], [499, 0, "http_4xx_other"], [500, 0, "http_500"],
+    [502, 0, "http_502"], [503, 0, "http_503"], [504, 0, "http_504"], [501, 0, "http_5xx_other"],
+    [599, 0, "http_5xx_other"], [200, 0, "http_unexpected"], [302, 0, "http_unexpected"], [100, 0, "http_unexpected"],
+  ])("status %i code %i -> %s", (status, code, want) => expect(httpErrorReason(status, code)).toBe(want));
+
+  it("every reason has a label, and the k6 source agrees with the TS function", () => {
+    for (const r of ERROR_REASONS) expect(ERROR_REASON_LABELS[r]).toBeTruthy();
+    const fn = new Function(`${httpErrorReasonSource("f")}\nreturn f;`)() as (s: number, c: number) => string;
+    for (let status = 0; status <= 599; status++) expect(fn(status, 0), `status ${status}`).toBe(httpErrorReason(status, 0));
+    for (const code of [0, 1000, 1050, 1100, 1101, 1110, 1111, 1201, 1211, 1212, 1220, 1300, 1311, 1400, 1600]) {
+      expect(fn(0, code), `code ${code}`).toBe(httpErrorReason(0, code));
+    }
+  });
+});
+
+describe("errorReasons", () => {
+  const withReasons = (er: Record<string, number>, errors = 0): StepCounts => ({ ...counts({ 0: 5 }, errors), errorReasons: er });
+  it("sums per step across shards and treats absent as none", () => {
+    const m = mergeShards([
+      shard(0, { a: withReasons({ http_401: 3, timeout: 1 }, 4) }),
+      shard(1, { a: withReasons({ http_401: 2 }, 2) }),
+      shard(2, { a: counts({ 0: 1 }) }),
+    ]);
+    expect(m.a!.errorReasons).toEqual({ http_401: 5, timeout: 1 });
+    expect(stepStats(m.a!, 10).errorReasons).toEqual({ http_401: 5, timeout: 1 });
+    expect(stepStats(counts({ 0: 1 }), 10).errorReasons).toEqual({});
+  });
+  it("rejects unknown keys, negative and non-integer counts", () => {
+    expect(() => mergeShards([shard(0, { a: withReasons({ nope: 1 }) })])).toThrow(/unknown error reason/);
+    expect(() => mergeShards([shard(0, { a: withReasons({ http_401: -1 }) })])).toThrow(/bad count/);
+    expect(() => mergeShards([shard(0, { a: withReasons({ http_401: 1.5 }) })])).toThrow(/bad count/);
   });
 });

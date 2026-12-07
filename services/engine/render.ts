@@ -8,7 +8,7 @@
  * also covers hostnames that resolve to them.
  */
 import { isForbiddenHost } from "@lt/shared/api";
-import { BUCKET_COUNT, bucketIndexSource } from "@lt/shared/histogram";
+import { BUCKET_COUNT, ERROR_REASONS, bucketIndexSource, httpErrorReasonSource } from "@lt/shared/histogram";
 import { shardLoad, totalDurationSec, validatePlan, type Plan, type TargetKind } from "@lt/shared/plan";
 
 export interface RenderTarget {
@@ -125,15 +125,20 @@ const MCP_URL = ${js(mcpUrl)};
 const TIMEOUT = ${js(REQUEST_TIMEOUT)};
 const BUCKETS = ${BUCKET_COUNT};
 ${bucketIndexSource("bucketIndex")}
+const REASONS = ${js(ERROR_REASONS)};
+${httpErrorReasonSource("httpErrorReason")}
 
 // One counter per (step, bucket) plus an error counter per step. Counters sum exactly across
 // shards, which is what lets the merge step produce exact merged percentiles (to bucket precision).
 const B = {};
 const E = {};
+const R = {};
 for (const s of STEPS) {
   B[s.id] = [];
   for (let i = 0; i < BUCKETS; i++) B[s.id].push(new Counter("lt_b_" + s.id + "_" + i));
   E[s.id] = new Counter("lt_err_" + s.id);
+  R[s.id] = {};
+  for (const reason of REASONS) R[s.id][reason] = new Counter("lt_er_" + s.id + "_" + reason);
 }
 
 let TOTAL_W = 0;
@@ -144,9 +149,13 @@ function pick() {
   return STEPS[STEPS.length - 1];
 }
 
-function record(step, durationMs, ok) {
+// reason is null on success, else one of REASONS.
+function record(step, durationMs, reason) {
   B[step.id][bucketIndex(durationMs)].add(1);
-  if (!ok) E[step.id].add(1);
+  if (reason) {
+    E[step.id].add(1);
+    R[step.id][reason].add(1);
+  }
 }
 
 export const options = {
@@ -175,7 +184,7 @@ function httpStep(s) {
     tags: { name: s.id },
   });
   const ok = s.expect ? s.expect.indexOf(res.status) >= 0 : res.status >= 200 && res.status < 400;
-  record(s, res.timings.duration, ok);
+  record(s, res.timings.duration, ok ? null : httpErrorReason(res.status, res.error_code || 0));
 }
 
 // ---- MCP over streamable HTTP: one session per VU, created lazily, replaced if the server drops it.
@@ -224,7 +233,7 @@ function mcpPost(payload, tag) {
   });
 }
 
-// Returns null on success, or the failed response (so its time is still recorded).
+// Returns null on success, or { res, reason } for the failed response (so its time is still recorded).
 function mcpConnect() {
   mcp = null;
   const id = ++rpcId;
@@ -238,7 +247,9 @@ function mcpConnect() {
     "mcp_initialize",
   );
   const msg = res.status === 200 ? rpcMessage(res, id) : null;
-  if (!msg || !msg.result) return res;
+  if (!msg || !msg.result) {
+    return { res, reason: res.status === 200 ? "mcp_session" : httpErrorReason(res.status, res.error_code || 0) };
+  }
   mcp = { sid: res.headers["Mcp-Session-Id"] || null, ver: msg.result.protocolVersion || ${js(MCP_PROTOCOL_VERSION)} };
   mcpPost({ jsonrpc: "2.0", method: "notifications/initialized" }, "mcp_initialized");
   return null;
@@ -247,13 +258,18 @@ function mcpConnect() {
 function mcpStep(s) {
   if (!mcp) {
     const failed = mcpConnect();
-    if (failed) return record(s, failed.timings.duration, false);
+    if (failed) return record(s, failed.res.timings.duration, failed.reason);
   }
   const id = ++rpcId;
   const res = mcpPost({ jsonrpc: "2.0", id, method: "tools/call", params: { name: s.tool, arguments: s.args } }, s.id);
   if (res.status === 404 || res.status === 400) mcp = null; // session gone; reconnect next iteration
   const msg = res.status === 200 ? rpcMessage(res, id) : null;
-  record(s, res.timings.duration, !!msg && !msg.error && !(msg.result && msg.result.isError));
+  let reason = null;
+  if (res.status !== 200) reason = httpErrorReason(res.status, res.error_code || 0);
+  else if (!msg) reason = "mcp_bad_response";
+  else if (msg.error) reason = "mcp_rpc_error";
+  else if (msg.result && msg.result.isError) reason = "mcp_tool_error";
+  record(s, res.timings.duration, reason);
 }
 
 export default function () {
@@ -269,7 +285,12 @@ export function handleSummary(data) {
   for (const s of STEPS) {
     const buckets = [];
     for (let i = 0; i < BUCKETS; i++) buckets.push(count("lt_b_" + s.id + "_" + i));
-    steps[s.id] = { errors: count("lt_err_" + s.id), buckets };
+    const errorReasons = {};
+    for (const reason of REASONS) {
+      const n = count("lt_er_" + s.id + "_" + reason);
+      if (n > 0) errorReasons[reason] = n;
+    }
+    steps[s.id] = { errors: count("lt_err_" + s.id), buckets, errorReasons };
   }
   const summary = {
     version: 1,

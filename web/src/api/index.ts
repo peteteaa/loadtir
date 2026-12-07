@@ -1,20 +1,21 @@
 import { createHttpApi } from "./http";
+import { getConfig } from "../config";
 import type { Api } from "./types";
 
 let impl: Promise<Api> | null = null;
 
-/** The mock (and its validators) is only fetched when VITE_API is "mock" or unset. */
+/** The mock (and its validators) is only fetched when VITE_API is "mock" (no config.json). */
 function load(): Promise<Api> {
   impl ??= (() => {
-    const mode = import.meta.env.VITE_API;
-    if (!mode || mode === "mock") return import("./mock").then((m) => m.createMockApi());
-    return Promise.resolve(createHttpApi(import.meta.env.VITE_API_URL ?? ""));
+    const c = getConfig();
+    if (c.apiMode === "mock") return import("./mock").then((m) => m.createMockApi());
+    return Promise.resolve(createHttpApi(c.apiUrl));
   })();
   return impl;
 }
 
 const methods = [
-  "listTargets", "createTarget", "getTarget", "deleteTarget", "listTests", "createTest",
+  "listTargets", "createTarget", "getTarget", "deleteTarget", "deleteTest", "listTests", "createTest",
   "getTest", "updatePlan", "createRun", "getRun", "getRunResults",
 ] as const satisfies readonly (keyof Api)[];
 

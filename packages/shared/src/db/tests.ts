@@ -158,7 +158,8 @@ export async function savePlan(db: Queryable, testId: string, plan: Plan, discov
     "select g.kind from tests t join targets g on g.id = t.target_id where t.id = $1",
     [testId],
   );
-  if (!rows[0]) throw notFound("Test");
+  // The test may have been deleted while the planning pipeline ran: nothing to save.
+  if (!rows[0]) return false;
   const v = validatePlan(plan, { targetKind: rows[0].kind });
   if (!v.ok) throw new Error(`refusing to save an invalid plan: ${v.errors.join("; ")}`);
   const res = await db.query(
@@ -170,7 +171,10 @@ export async function savePlan(db: Queryable, testId: string, plan: Plan, discov
   return res.rowCount === 1;
 }
 
-/** mark-plan-failed. Same "only from planning" rule as savePlan. */
+/**
+ * mark-plan-failed. Same "only from planning" rule as savePlan. A test deleted mid-planning
+ * matches no row, so this is a no-op (false) too.
+ */
 export async function markPlanFailed(db: Queryable, testId: string, error: string): Promise<boolean> {
   const res = await db.query(
     `update tests set status = 'plan_failed', plan_error = $2, updated_at = now()
@@ -178,4 +182,27 @@ export async function markPlanFailed(db: Queryable, testId: string, error: strin
     [testId, error.slice(0, 2000)],
   );
   return res.rowCount === 1;
+}
+
+/**
+ * Deletes the test and its runs and results (cascade). Refused while one of its runs is active.
+ * A test still in "planning" can be deleted: save-plan and mark-plan-failed then match no row
+ * and no-op.
+ */
+export async function deleteTest(pool: Pool, caller: Caller, id: string): Promise<void> {
+  if (!isUuid(id)) throw notFound("Test");
+  await withTransaction(pool, async (tx) => {
+    // Same lock as createRun and deleteTarget, so a run can't start between the check and the delete.
+    await lockUser(tx, caller.sub);
+    const { rows } = await tx.query<{ active: boolean }>(
+      `select exists (
+         select 1 from runs r where r.test_id = tests.id and r.status in ('queued', 'running', 'merging', 'reporting')
+       ) as active
+       from tests where id = $1 and owner_sub = $2`,
+      [id, caller.sub],
+    );
+    if (!rows[0]) throw notFound("Test");
+    if (rows[0].active) throw new AppError(409, "A run of this test is in progress; wait for it to finish");
+    await tx.query("delete from tests where id = $1 and owner_sub = $2", [id, caller.sub]);
+  });
 }
