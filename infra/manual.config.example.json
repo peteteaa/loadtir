@@ -18,5 +18,6 @@
   "COGNITO_DOMAIN": "https://lt-auth-123456789012.auth.us-east-1.amazoncognito.com",
   "COGNITO_CLIENT_ID": "xxxxxxxxxxxxxxxxxxxxxxxxxx",
   "API_URL": "https://api.example.com",
-  "TURNSTILE_SITE_KEY": "0x4AAAAAAAxxxxxxxxxxxxxx"
+  "TURNSTILE_SITE_KEY": "0x4AAAAAAAxxxxxxxxxxxxxx",
+  "GOOGLE_ENABLED": "false"
 }

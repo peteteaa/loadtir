@@ -360,7 +360,8 @@ writeJson("eventbridge-rules.json", ebRules);
 // ---------------------------------------------------------------- 6. web config
 const webConfig: WebRuntimeConfig = {
   apiUrl: "<<API_URL>>",
-  auth: { domain: "<<COGNITO_DOMAIN>>", clientId: "<<COGNITO_CLIENT_ID>>", googleEnabled: false },
+  // GOOGLE_ENABLED: "true" once the Google identity provider is on the user pool and the app client.
+  auth: { domain: "<<COGNITO_DOMAIN>>", clientId: "<<COGNITO_CLIENT_ID>>", googleEnabled: String(config.GOOGLE_ENABLED ?? "") === "true" },
   turnstileSiteKey: "<<TURNSTILE_SITE_KEY>>",
 };
 writeJson("web-config.json", webConfig);
