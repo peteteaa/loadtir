@@ -33,7 +33,7 @@ export interface HttpStep {
   headers?: Record<string, string>;
   /** Any JSON value; sent as application/json. */
   body?: unknown;
-  /** Relative share of traffic, 1..100. */
+  /** Not used: the rate is split evenly between steps. Kept (1..100) so older plans stay valid. */
   weight: number;
   /** Statuses that count as success. Default: 200-399. */
   expectStatus?: number[];
@@ -56,8 +56,36 @@ export interface Stage {
   targetRps: number;
 }
 
+/**
+ * Stands in for the target's auth token in http step header and query values. The token itself
+ * is typed in when a run starts and filled in only inside that run's k6 script; plans, the
+ * database, Step Functions and the LLM never see it.
+ */
+export const TOKEN_PLACEHOLDER = "{{token}}";
+
+/**
+ * How the target authenticates, written by the planner from the spec. The AI never writes shell:
+ * the web app turns `tokenRequest` into a curl command itself, always to the target's own host.
+ */
+export interface PlanAuth {
+  /** Plain-language note: what token is needed and where it goes. */
+  instructions: string;
+  /** An endpoint on the target that issues tokens (a login or token route), when the spec has one. */
+  tokenRequest?: {
+    method: "GET" | "POST";
+    /** Appended to the target's base URL, like a step path. */
+    path: string;
+    /** JSON body fields. Values are examples or <UPPER_SNAKE> placeholders the user replaces. */
+    body?: Record<string, string>;
+    /** Where the token is in the JSON response, as a dot path: "token", "data.access_token". */
+    tokenField: string;
+  };
+}
+
 export interface Plan {
   version: 1;
+  /** Present when steps use {{token}}: how to get the token to enter at run time. */
+  auth?: PlanAuth;
   title: string;
   targetKind: TargetKind;
   load: {
@@ -65,6 +93,12 @@ export interface Plan {
     stages: Stage[];
     /** Upper bound on concurrent VUs across all shards. */
     maxVUs: number;
+    /**
+     * What the rate means. "total" (default, also when absent): the rate is the total across all
+     * steps, split evenly between them. "perStep": every step gets the full rate on its own, so the
+     * total is rate x number of steps. Step weights are ignored in both modes.
+     */
+    rateScope?: "total" | "perStep";
   };
   shards: number;
   steps: PlanStep[];
@@ -80,7 +114,9 @@ const STEP_ID = "^[a-z][a-z0-9_]{0,31}$";
 // One leading slash (a second would make it protocol-relative), no whitespace,
 // backslashes, query or fragment. The query goes in `query`.
 const PATH = "^/(?!/)[^\\s\\\\?#]*$";
-const HEADER_NAME = "^[A-Za-z0-9-]{1,64}$";
+// Real APIs use "_" and "." in header names (Swagger Petstore's `api_key`). Names reach the k6
+// script JSON-encoded, so these are as safe as letters; spaces and ":" stay out.
+const HEADER_NAME = "^[A-Za-z0-9_.-]{1,64}$";
 const NO_NEWLINES = "^[^\\r\\n]*$";
 
 /** Headers a plan may not set: hop-by-hop, framing, or routing. */
@@ -132,6 +168,7 @@ export const PLAN_SCHEMA = {
           },
         },
         maxVUs: { type: "integer", minimum: 1, maximum: CAPS.maxVUs },
+        rateScope: { type: "string", enum: ["total", "perStep"] },
       },
     },
     shards: { type: "integer", minimum: 1, maximum: CAPS.maxShards },
@@ -195,6 +232,30 @@ export const PLAN_SCHEMA = {
       },
     },
     notes: { type: "string", maxLength: 4000 },
+    auth: {
+      type: "object",
+      additionalProperties: false,
+      required: ["instructions"],
+      properties: {
+        instructions: { type: "string", minLength: 1, maxLength: 500 },
+        tokenRequest: {
+          type: "object",
+          additionalProperties: false,
+          required: ["method", "path", "tokenField"],
+          properties: {
+            method: { enum: ["GET", "POST"] },
+            path: { type: "string", minLength: 1, maxLength: 512, pattern: PATH },
+            body: {
+              type: "object",
+              maxProperties: 10,
+              propertyNames: { pattern: "^[A-Za-z0-9_.-]{1,64}$" },
+              additionalProperties: { type: "string", maxLength: 200, pattern: NO_NEWLINES },
+            },
+            tokenField: { type: "string", pattern: "^[A-Za-z0-9_]{1,64}(\\.[A-Za-z0-9_]{1,64}){0,4}$" },
+          },
+        },
+      },
+    },
   },
 } as const;
 
@@ -217,6 +278,77 @@ export function totalDurationSec(plan: Pick<Plan, "load">): number {
 
 export function peakRps(plan: Pick<Plan, "load">): number {
   return Math.max(plan.load.startRps, ...plan.load.stages.map((s) => s.targetRps));
+}
+
+export function isPerStep(plan: Pick<Plan, "load">): boolean {
+  return plan.load.rateScope === "perStep";
+}
+
+/** Peak rps summed over all steps: the configured peak, times the step count in perStep mode. */
+export function totalPeakRps(plan: Pick<Plan, "load" | "steps">): number {
+  return peakRps(plan) * (isPerStep(plan) ? plan.steps.length : 1);
+}
+
+/** About one k6 shard per this many rps of total peak load (the planner follows the same rule). */
+export const RPS_PER_SHARD = 125;
+
+/** Shards for a total peak rate: one per RPS_PER_SHARD rps, between 1 and the cap. */
+export function shardsFor(totalRps: number): number {
+  return Math.min(CAPS.maxShards, Math.max(1, Math.ceil(totalRps / RPS_PER_SHARD)));
+}
+
+/**
+ * The plan with the same rate applied the other way: 100 rps split across 5 endpoints becomes
+ * 100 rps on each of them (500 rps total), and back. The rate numbers don't change, so the total
+ * load is multiplied or divided by the number of steps. Shards and VUs follow the total: going
+ * per-endpoint raises shards to one per RPS_PER_SHARD rps and multiplies maxVUs by the step count
+ * (capped, and at least shards × steps); going back trims shards to what the smaller total needs and
+ * divides maxVUs again. The result can be over the rps cap (validatePlan rejects it): check
+ * totalPeakRps before offering the switch.
+ */
+export function withRateScope(plan: Plan, scope: "total" | "perStep"): Plan {
+  if (isPerStep(plan) === (scope === "perStep")) return plan;
+  const n = plan.steps.length;
+  const rate = peakRps(plan);
+  if (scope === "perStep") {
+    const shards = Math.max(plan.shards, shardsFor(rate * n));
+    const maxVUs = Math.min(CAPS.maxVUs, Math.max(plan.load.maxVUs * n, shards * n));
+    return { ...plan, shards, load: { ...plan.load, maxVUs, rateScope: "perStep" } };
+  }
+  const { rateScope: _drop, ...load } = plan.load;
+  const shards = Math.min(plan.shards, shardsFor(rate));
+  const maxVUs = Math.max(shards, Math.ceil(plan.load.maxVUs / n));
+  return { ...plan, shards, load: { ...load, maxVUs } };
+}
+
+/**
+ * The plan with its peak rate set to `rps`, keeping the ramp's shape: the start rate and every
+ * stage target are scaled by rps / current peak (rounded, a nonzero rate stays at least 1), and the
+ * peak lands on `rps` exactly. The rate keeps its meaning (split evenly, or on each endpoint).
+ * Shards and VUs follow the new total: shards to one per RPS_PER_SHARD rps (raised when the load
+ * goes up, trimmed when it goes down) and maxVUs in proportion, within the caps. The result can be
+ * over the rps cap; run validatePlan before saving it.
+ */
+export function withPeakRps(plan: Plan, rps: number): Plan {
+  const old = peakRps(plan);
+  if (rps === old) return plan;
+  const f = old === 0 ? 0 : rps / old;
+  const scale = (r: number) => (old === 0 || r === old ? rps : r === 0 ? 0 : Math.max(1, Math.round(r * f)));
+  const perStepN = isPerStep(plan) ? plan.steps.length : 1;
+  const need = shardsFor(rps * perStepN);
+  const shards = rps > old ? Math.max(plan.shards, need) : Math.min(plan.shards, need);
+  const ratio = old === 0 ? 1 : rps / old;
+  const maxVUs = Math.min(CAPS.maxVUs, Math.max(shards * perStepN, Math.ceil(plan.load.maxVUs * ratio)));
+  return {
+    ...plan,
+    shards,
+    load: {
+      ...plan.load,
+      startRps: scale(plan.load.startRps),
+      stages: plan.load.stages.map((st) => ({ ...st, targetRps: scale(st.targetRps) })),
+      maxVUs,
+    },
+  };
 }
 
 /**
@@ -243,6 +375,16 @@ export function validatePlan(input: unknown, opts: { targetKind?: TargetKind } =
   if (plan.load.maxVUs < plan.shards) {
     errors.push(`/load/maxVUs: ${plan.load.maxVUs} VUs can't be split across ${plan.shards} shards`);
   }
+  if (totalPeakRps(plan) > CAPS.maxRps) {
+    errors.push(
+      `/load: ${plan.steps.length} endpoints × ${peakRps(plan)} rps = ${totalPeakRps(plan)} rps total, over the ${CAPS.maxRps} rps limit`,
+    );
+  }
+  if (isPerStep(plan) && plan.load.maxVUs < plan.shards * plan.steps.length) {
+    errors.push(
+      `/load/maxVUs: with rateScope "perStep" every step needs at least one VU per shard, so maxVUs must be at least ${plan.shards} shards × ${plan.steps.length} steps = ${plan.shards * plan.steps.length}`,
+    );
+  }
   if (opts.targetKind && plan.targetKind !== opts.targetKind) {
     errors.push(`/targetKind: plan is "${plan.targetKind}" but the target is "${opts.targetKind}"`);
   }
@@ -267,10 +409,41 @@ export function validatePlan(input: unknown, opts: { targetKind?: TargetKind } =
       if (step.body !== undefined && (step.method === "GET" || step.method === "DELETE")) {
         errors.push(`/steps/${i}/body: ${step.method} requests can't have a body`);
       }
+      for (const [where, values] of [["headers", step.headers], ["query", step.query]] as const) {
+        for (const [k, v] of Object.entries(values ?? {})) {
+          if (/\{\{/.test(v.replaceAll(TOKEN_PLACEHOLDER, ""))) {
+            errors.push(`/steps/${i}/${where}/${k}: the only placeholder allowed is ${TOKEN_PLACEHOLDER}`);
+          }
+        }
+      }
+      if (step.body !== undefined && JSON.stringify(step.body).includes("{{")) {
+        errors.push(`/steps/${i}/body: placeholders aren't allowed in a body; put ${TOKEN_PLACEHOLDER} in a header or query value`);
+      }
     }
   });
+  if (plan.auth?.tokenRequest?.path.split("/").some((seg) => seg === ".." || seg === ".")) {
+    errors.push("/auth/tokenRequest/path: dot segments aren't allowed");
+  }
+  if (plan.auth?.tokenRequest?.method === "GET" && plan.auth.tokenRequest.body) {
+    errors.push("/auth/tokenRequest/body: a GET token request can't have a body");
+  }
 
   return errors.length ? { ok: false, errors } : { ok: true, plan };
+}
+
+/** True when some http step uses {{token}}, so a run needs a token typed in. */
+export function planNeedsToken(plan: Pick<Plan, "steps">): boolean {
+  return plan.steps.some(
+    (s) => s.kind === "http" && [...Object.values(s.headers ?? {}), ...Object.values(s.query ?? {})].some((v) => v.includes(TOKEN_PLACEHOLDER)),
+  );
+}
+
+/** A token typed in at run time: printable, single-line, bounded. Returns an error message or null. */
+export function checkAuthToken(token: unknown): string | null {
+  if (typeof token !== "string" || token.trim() === "") return "authToken: required, because this plan uses {{token}}";
+  if (token.length > 4096) return "authToken: longer than 4096 characters";
+  if (!/^[\x20-\x7e]+$/.test(token)) return "authToken: only printable ASCII on a single line";
+  return null;
 }
 
 export interface ShardLoad {
@@ -301,6 +474,21 @@ export function shardLoad(plan: Plan, index: number): ShardLoad {
     preAllocatedVUs: Math.max(1, Math.ceil(maxVUs / 4)),
     maxVUs,
   };
+}
+
+/**
+ * perStep mode: split one shard's maxVUs across the steps. Floor share each, remainder to the
+ * first steps; every step gets at least 1 (validatePlan guarantees maxVUs >= steps per shard).
+ * preAllocatedVUs follows shardLoad: ceil(share / 4), at least 1.
+ */
+export function splitStepVUs(shardMaxVUs: number, steps: number): { preAllocatedVUs: number; maxVUs: number }[] {
+  if (!Number.isInteger(steps) || steps < 1 || !Number.isInteger(shardMaxVUs) || shardMaxVUs < steps) {
+    throw new RangeError(`can't split ${shardMaxVUs} VUs across ${steps} steps`);
+  }
+  return Array.from({ length: steps }, (_, i) => {
+    const maxVUs = Math.floor(shardMaxVUs / steps) + (i < shardMaxVUs % steps ? 1 : 0);
+    return { preAllocatedVUs: Math.max(1, Math.ceil(maxVUs / 4)), maxVUs };
+  });
 }
 
 /** Human label for a step, used in results tables and the AI report. */

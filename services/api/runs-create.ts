@@ -10,7 +10,7 @@ export const defaultDeps: Deps = { pool: () => getPool() };
 
 export function makeHandler(deps: Deps) {
   return dataHandler(async (req: RunsCreateRequest) => {
-    const { run, input } = await createRun(deps.pool(), req.caller, req.testId);
+    const { run, input } = await createRun(deps.pool(), req.caller, req.testId, { hasAuthToken: req.hasAuthToken === true });
     return { run, input };
   });
 }

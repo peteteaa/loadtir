@@ -13,7 +13,7 @@
  *   GET    /tests/{id}            → TestDetailDto
  *   DELETE /tests/{id}            → (empty)                                    204   409 if a run is active
  *   PUT    /tests/{id}/plan       UpdatePlanBody → TestDetailDto                     409 while planning
- *   POST   /tests/{id}/runs       → RunSummaryDto                              202   409 / 429 on caps
+ *   POST   /tests/{id}/runs       CreateRunBody → RunSummaryDto                202   409 / 429 on caps; 400 if the plan uses {{token}} and none was given
  *   GET    /runs/{id}             → RunDetailDto
  *   GET    /runs/{id}/results     → RunResultsDto                                    404 until merged
  *
@@ -90,6 +90,14 @@ export interface ListTestsResponse {
 }
 
 // ---- Runs ----
+
+/**
+ * Optional. `authToken` replaces {{token}} in the plan for this run only; it is never stored in the
+ * database or returned by any route, and it is deleted from S3 when the run ends.
+ */
+export interface CreateRunBody {
+  authToken?: string;
+}
 
 export interface RunTotals {
   requests: number;

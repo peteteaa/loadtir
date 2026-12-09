@@ -7,6 +7,10 @@ import { useWidth } from "../lib/useWidth";
 const TICK = 11;
 const TITLE = 12;
 const CHAR = 6.2; // approx glyph width at 11px
+// Pencil look: shared SVG filter and hatch fill from index.html.
+const SKETCH = "url(#lt-sketch)";
+const HATCH = "url(#lt-hatch)";
+const HATCH_BAD = "url(#lt-hatch-bad)";
 
 export function RpsChart({ plan }: { plan: Pick<Plan, "load"> }) {
   const [ref, W] = useWidth();
@@ -34,13 +38,13 @@ export function RpsChart({ plan }: { plan: Pick<Plan, "load"> }) {
         ))}
         <text fontSize={TITLE} x={(L + W - R) / 2} y={H - 5} textAnchor="middle">Time since start</text>
         <text fontSize={TITLE} x={12} y={(T + H - B) / 2} textAnchor="middle" transform={`rotate(-90 12 ${(T + H - B) / 2})`}>Target rps</text>
-        <polygon points={area} style={{ fill: "var(--c1)", opacity: 0.15 }} />
-        <polyline points={line} fill="none" strokeWidth={2.5} style={{ stroke: "var(--c1)" }} />
+        <g filter={SKETCH}>
+          <polygon className="area" points={area} fill={HATCH} />
+          <polyline className="line" points={line} />
+          {pts.map((p, i) => <circle key={i} className="dot" cx={x(p.t)} cy={y(p.rps)} r={3.5} />)}
+        </g>
         {pts.map((p, i) => (
-          <g key={i}>
-            <circle cx={x(p.t)} cy={y(p.rps)} r={3.5} style={{ fill: "var(--c1)" }} />
-            <text className="val" fontSize={TICK} x={x(p.t)} y={y(p.rps) - 8} textAnchor={i === 0 ? "start" : i === pts.length - 1 ? "end" : "middle"}>{p.rps}</text>
-          </g>
+          <text key={i} className="val" fontSize={TICK} x={x(p.t)} y={y(p.rps) - 8} textAnchor={i === 0 ? "start" : i === pts.length - 1 ? "end" : "middle"}>{p.rps}</text>
         ))}
       </svg>
     </div>
@@ -48,9 +52,9 @@ export function RpsChart({ plan }: { plan: Pick<Plan, "load"> }) {
 }
 
 const SERIES = [
-  { key: "p50Ms", label: "p50", color: "var(--c1)" },
-  { key: "p95Ms", label: "p95", color: "var(--c2)" },
-  { key: "p99Ms", label: "p99", color: "var(--c3)" },
+  { key: "p50Ms", label: "p50", color: "var(--c1)", hatch: HATCH },
+  { key: "p95Ms", label: "p95", color: "var(--c2)", hatch: "url(#lt-hatch-c2)" },
+  { key: "p99Ms", label: "p99", color: "var(--c3)", hatch: HATCH_BAD },
 ] as const;
 
 /** Grouped horizontal bars of p50/p95/p99 per step, log-scaled x axis. */
@@ -63,6 +67,13 @@ export function PercentileChart({ steps }: { steps: StepResultDto[] }) {
   const axisTicks = W < 420 ? [1, 100, 10000] : [1, 10, 100, 1000, 10000];
   const plotBottom = H - axisH + 6;
   const maxChars = Math.floor((W - L * 2) / 7);
+  const bars = steps.flatMap((st, gi) =>
+    SERIES.map((s, si) => {
+      const v = st[s.key];
+      const w = v === null ? 0 : Math.max(2, x(logFraction(v)) - L);
+      return { key: `${st.stepId}-${s.key}`, y: T + gi * (groupH + groupGap) + labelH + si * (barH + gap), w, v, label: s.label, color: s.color, hatch: s.hatch };
+    }),
+  );
   return (
     <div ref={ref} className="chart-box">
       <div className="legend">
@@ -78,25 +89,13 @@ export function PercentileChart({ steps }: { steps: StepResultDto[] }) {
           </g>
         ))}
         <text fontSize={TITLE} x={(L + W - R) / 2} y={H - 4} textAnchor="middle">Latency (log scale)</text>
-        {steps.map((st, gi) => {
-          const y0 = T + gi * (groupH + groupGap);
-          return (
-            <g key={st.stepId}>
-              <text className="val" fontSize={TITLE} x={L} y={y0 + 12} style={{ fontWeight: 600 }}>{truncate(st.label, maxChars)}</text>
-              {SERIES.map((s, si) => {
-                const v = st[s.key];
-                const by = y0 + labelH + si * (barH + gap);
-                const w = v === null ? 0 : Math.max(2, x(logFraction(v)) - L);
-                return (
-                  <g key={s.key}>
-                    <rect x={L} y={by} width={w} height={barH} rx={2} style={{ fill: s.color }} />
-                    <text className="val" fontSize={TICK} x={L + w + 5} y={by + barH - 3}>{s.label} {formatMs(v)}</text>
-                  </g>
-                );
-              })}
-            </g>
-          );
-        })}
+        <g filter={SKETCH}>
+          {bars.map((b) => <rect key={b.key} className="bar" x={L} y={b.y} width={b.w} height={barH} fill={b.hatch} style={{ stroke: b.color }} />)}
+        </g>
+        {steps.map((st, gi) => (
+          <text key={st.stepId} className="val" fontSize={TITLE} x={L} y={T + gi * (groupH + groupGap) + 12} style={{ fontWeight: 600 }}>{truncate(st.label, maxChars)}</text>
+        ))}
+        {bars.map((b) => <text key={b.key} className="val" fontSize={TICK} x={L + b.w + 5} y={b.y + barH - 3}>{b.label} {formatMs(b.v)}</text>)}
       </svg>
     </div>
   );
@@ -122,13 +121,17 @@ export function Histogram({ step, boundsMs }: { step: StepResultDto; boundsMs: n
           </g>
         ))}
         <line className="axis" x1={L} x2={W - R} y1={H - B} y2={H - B} />
+        <g filter={SKETCH}>
+          {step.buckets.map((c, i) => {
+            const over = i >= boundsMs.length;
+            return c > 0 && <rect key={i} className={over ? "bar over" : "bar"} x={L + slot * i + 1} y={y(c)} width={Math.max(1, slot - 2)} height={H - B - y(c)} fill={over ? HATCH_BAD : HATCH} />;
+          })}
+        </g>
         {step.buckets.map((c, i) => {
           const cx = L + slot * i + slot / 2;
-          const over = i >= boundsMs.length;
           const vl = formatCompact(c);
           return (
             <g key={i}>
-              <rect x={L + slot * i + 1} y={y(c)} width={Math.max(1, slot - 2)} height={H - B - y(c)} rx={1.5} style={{ fill: over ? "var(--c3)" : "var(--c1)" }} />
               {c > 0 && vl.length * CHAR <= slot && <text className="val" fontSize={TICK} x={cx} y={y(c) - 4} textAnchor="middle">{vl}</text>}
               {i % stride === 0 && <text fontSize={TICK} x={cx} y={H - B + 14} textAnchor="middle">{labels[i]}</text>}
             </g>

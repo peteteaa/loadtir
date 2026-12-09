@@ -9,6 +9,7 @@ const USER_SAFE = new Set([
   "LlmNotConfigured",
   "LlmError",
   "StartExecutionFailed",
+  "AuthTokenMissing",
 ]);
 
 const BACKSTOP: Record<string, { run: string; plan: string }> = {
@@ -25,6 +26,20 @@ function lambdaMessage(cause: string): string {
     // plain-string Cause
   }
   return cause;
+}
+
+/**
+ * The reporter's Catch error → a short message for the run page. Never the raw Cause: for a Lambda
+ * error it is the whole payload, stack trace and file paths included.
+ */
+export function reportErrorMessage(err: SfnError): string {
+  const name = String(err?.Error ?? "");
+  const cause = String(err?.Cause ?? "");
+  // Our own LlmError messages are written for users (quota, timeout, cut off, …).
+  if (name === "LlmError" || name === "LlmNotConfigured") return lambdaMessage(cause).slice(0, 300);
+  if (name === "States.Timeout" || /timed ?out/i.test(name)) return "The AI took too long to write the report";
+  const label = name.replace(/[^\w.:-]/g, "").slice(0, 80) || "unknown error";
+  return `The report step failed (${label})`;
 }
 
 /** A Step Functions error → a short message that is safe to show the user. Never echoes ECS task JSON. */

@@ -173,6 +173,9 @@ export class EngineStack extends Stack {
       payload: step("reporter"),
       resultPath: "$.report",
     }).addCatch(noReport, { errors: ["States.ALL"], resultPath: "$.reportError" });
+    // Gemini overloads and timeouts both surface as LlmError; retry them like the Planner does.
+    // Worst case is 3 calls of up to 50 s plus 15 s of waits, inside the 300 s merge/report budget.
+    report.addRetry({ errors: ["LlmError"], maxAttempts: 2, interval: Duration.seconds(5), backoffRate: 2 });
 
     const runDef = render.next(shards).next(merge).next(report).next(complete).next(new sfn.Succeed(this, "RunSucceeded"));
     // max plan + 600 s of slack + 300 s for merge/report.

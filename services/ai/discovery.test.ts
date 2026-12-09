@@ -446,14 +446,13 @@ describe("example bodies", () => {
   });
 });
 
-describe("web-search fallback", () => {
-  const usable = JSON.stringify({ specUrl: null, endpoints: [{ method: "GET", path: "/things", summary: "List", auth: null, requestBodyExample: null }] });
-  const prov = (generateGrounded: LlmProvider["generateGrounded"]) => {
-    const spy = vi.fn(generateGrounded);
-    const provider: LlmProvider = { generateJson: async () => ({}), generateText: async () => "", generateGrounded: spy };
+describe("no-spec fallback with a provider", () => {
+  const prov = (generateJson: LlmProvider["generateJson"]) => {
+    const spy = vi.fn(generateJson);
+    const provider: LlmProvider = { generateJson: spy, generateText: async () => "" };
     return { provider, spy };
   };
-  const notFound = async (url: string) => fakeRes("", url.includes("/things") ? 200 : 404);
+  const notFound = async () => fakeRes("", 404);
   const run = async (p: (() => LlmProvider) | undefined, specUrl: string | null = null, fetchImpl: DiscoveryDeps["fetch"] = notFound) => {
     const t = makeDeps(fetchImpl);
     t.deps.provider = p;
@@ -462,17 +461,8 @@ describe("web-search fallback", () => {
   };
 
   afterEach(() => {
-    delete process.env.DISCOVERY_SEARCH;
     delete process.env.DISCOVERY_SITE;
     delete process.env.DISCOVERY_APIS_GURU;
-  });
-
-  it("stores ai-search endpoints when there is no spec", async () => {
-    const { provider } = prov(async () => ({ text: usable, sources: [] }));
-    const { out, t } = await run(() => provider);
-    expect(out.endpointCount).toBe(1);
-    expect(t.doc().endpoints![0]).toMatchObject({ source: "ai-search", verified: true, path: "/things" });
-    expect(t.doc().searchNote).toContain("Gemini web search");
   });
 
   it("keeps the empty no-spec doc when the provider fails or is missing", async () => {
@@ -488,26 +478,17 @@ describe("web-search fallback", () => {
     }
   });
 
-  it("DISCOVERY_SEARCH=off never calls the provider", async () => {
-    process.env.DISCOVERY_SEARCH = "off";
-    const { provider, spy } = prov(async () => ({ text: usable, sources: [] }));
-    const { out } = await run(() => provider);
-    expect(out.endpointCount).toBe(0);
-    expect(spy).not.toHaveBeenCalled();
-  });
-
-  it("an explicit spec URL failure never searches", async () => {
-    const { provider, spy } = prov(async () => ({ text: usable, sources: [] }));
+  it("an explicit spec URL failure never falls back", async () => {
+    const { provider, spy } = prov(async () => ({}));
     await expect(run(() => provider, "https://api.example.com/spec.json")).rejects.toMatchObject({ name: "DiscoveryFailed" });
     expect(spy).not.toHaveBeenCalled();
   });
 });
 
-describe("fallback chain: site -> APIs.guru -> grounded search", () => {
+describe("fallback chain: site -> APIs.guru", () => {
   const SPEC = JSON.stringify({ openapi: "3.0.0", info: { title: "S" }, paths: { "/things": { get: { summary: "list" } } } });
   const HOME = '<html><body><link rel="service-desc" href="/spec.json"></body></html>';
   const hdr = { "content-type": "text/html" };
-  const usable = JSON.stringify({ specUrl: null, endpoints: [{ method: "GET", path: "/things", summary: "List", auth: null, requestBodyExample: null }] });
   // x-origin names the target host: APIs.guru matches need that evidence (or the exact provider:host key).
   const guruListing = JSON.stringify({ apis: { "example.com": { swaggerUrl: "https://api.apis.guru/spec/example.json", info: { "x-origin": [{ url: "https://api.example.com/openapi.json" }] } } } });
 
@@ -523,60 +504,46 @@ describe("fallback chain: site -> APIs.guru -> grounded search", () => {
       if (url === "https://api.apis.guru/spec/example.json" && o.guru) return fakeRes(SPEC);
       return fakeRes("", url.endsWith("/things") ? 200 : 404);
     };
-    const spy = vi.fn(async () => ({ text: usable, sources: [] }));
-    const provider: LlmProvider = { generateJson: async () => ({}), generateText: async () => "", generateGrounded: spy };
+    const provider: LlmProvider = { generateJson: async () => ({}), generateText: async () => "" };
     const t = makeDeps(fetch);
     t.deps.provider = () => provider;
     const run = (specUrl: string | null = null) => makeHandler(() => t.deps)(input("rest", "https://api.example.com", specUrl));
-    return { t, urls, spy, run };
+    return { t, urls, run };
   };
   const guruFetched = (urls: string[]) => urls.some((u) => u.includes("apis.guru"));
 
   afterEach(() => {
-    delete process.env.DISCOVERY_SEARCH;
     delete process.env.DISCOVERY_SITE;
     delete process.env.DISCOVERY_APIS_GURU;
   });
 
-  it("site finds a spec: APIs.guru and search are never touched", async () => {
+  it("site finds a spec: APIs.guru is never touched", async () => {
     const s = setup({ site: true, guru: true });
     expect((await s.run()).endpointCount).toBe(1);
     expect(s.t.doc()).toMatchObject({ discoverySource: "site-link", specUrl: "https://api.example.com/spec.json" });
     expect(guruFetched(s.urls)).toBe(false);
-    expect(s.spy).not.toHaveBeenCalled();
   });
 
-  it("site fails: APIs.guru is used and search is skipped", async () => {
+  it("site fails: APIs.guru is used", async () => {
     const s = setup({ guru: true });
     expect((await s.run()).endpointCount).toBe(1);
     expect(s.t.doc()).toMatchObject({ discoverySource: "apis-guru", specUrl: "https://api.apis.guru/spec/example.json" });
-    expect(s.spy).not.toHaveBeenCalled();
-  });
-
-  it("site and APIs.guru fail: grounded search is tried", async () => {
-    const s = setup({});
-    expect((await s.run()).endpointCount).toBe(1);
-    expect(s.t.doc().discoverySource).toBe("ai-search");
-    expect(s.spy).toHaveBeenCalledTimes(1);
   });
 
   it("everything fails: empty doc with the joined notes", async () => {
     const s = setup({});
-    s.spy.mockResolvedValue({ text: "nothing", sources: [] });
     expect((await s.run()).endpointCount).toBe(0);
     const doc = s.t.doc();
     expect(doc).toMatchObject({ endpoints: [], specUrl: null, discoverySource: "none" });
-    expect(doc.searchNote).toMatch(/^site: .* apis-guru: .* search: /);
+    expect(doc.searchNote).toMatch(/^site: .* apis-guru: /);
   });
 
   it("env switches turn each step off", async () => {
     process.env.DISCOVERY_SITE = "off";
     process.env.DISCOVERY_APIS_GURU = "off";
-    process.env.DISCOVERY_SEARCH = "off";
     const s = setup({ site: true, guru: true });
     expect((await s.run()).endpointCount).toBe(0);
     expect(s.urls.filter((u) => !/\/(openapi\.json|swagger\.json|v3\/api-docs|openapi\.yaml|swagger\/v1\/swagger\.json|api-docs)$/.test(u))).toEqual([]);
-    expect(s.spy).not.toHaveBeenCalled();
     expect(s.t.doc().searchNote).toBeUndefined();
 
     process.env.DISCOVERY_SITE = "off";
@@ -590,6 +557,5 @@ describe("fallback chain: site -> APIs.guru -> grounded search", () => {
     const s = setup({ site: true, guru: true });
     await expect(s.run("https://api.example.com/missing.json")).rejects.toMatchObject({ name: "DiscoveryFailed" });
     expect(guruFetched(s.urls)).toBe(false);
-    expect(s.spy).not.toHaveBeenCalled();
   });
 });

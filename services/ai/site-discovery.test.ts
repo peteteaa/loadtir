@@ -23,7 +23,7 @@ function fake(routes: Routes) {
 }
 const mkProvider = (impl: LlmProvider["generateJson"] = async () => ({ endpoints: [] })) => {
   const gen = vi.fn(impl);
-  const p: LlmProvider = { generateJson: gen, generateText: async () => "", generateGrounded: async () => ({ text: "", sources: [] }) };
+  const p: LlmProvider = { generateJson: gen, generateText: async () => "" };
   return { p, gen };
 };
 const far = () => Date.now() + 100_000;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import type { RunStatus, TestStatus } from "@lt/shared/contracts";
+import { Doodle } from "./doodles";
 
 export function Spinner({ label }: { label?: string }) {
   return (
@@ -42,7 +43,12 @@ export function ErrorList({ title, errors }: { title: string; errors: string[] }
 }
 
 export function Empty({ children }: { children: ReactNode }) {
-  return <div className="card empty">{children}</div>;
+  return (
+    <div className="card empty">
+      <Doodle kind="sleepy" />
+      {children}
+    </div>
+  );
 }
 
 const TEST_BADGE: Record<TestStatus, [string, string]> = {
@@ -59,13 +65,18 @@ const RUN_BADGE: Record<RunStatus, [string, string]> = {
   failed: ["Failed", "bad"],
 };
 
+const humanize = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1).replace(/_/g, " ") : "Unknown");
+
+// Work still in progress: the badge's square blinks.
+const LIVE = new Set<TestStatus | RunStatus>(["planning", "running", "merging", "reporting"]);
+
 export function TestBadge({ status }: { status: TestStatus }) {
-  const [text, cls] = TEST_BADGE[status];
-  return <span className={`badge ${cls}`}>{text}</span>;
+  const [text, cls] = TEST_BADGE[status] ?? [humanize(status), "neutral"];
+  return <span className={`badge ${cls}${LIVE.has(status) ? " live" : ""}`}>{text}</span>;
 }
 export function RunBadge({ status }: { status: RunStatus }) {
-  const [text, cls] = RUN_BADGE[status];
-  return <span className={`badge ${cls}`}>{text}</span>;
+  const [text, cls] = RUN_BADGE[status] ?? [humanize(status), "neutral"];
+  return <span className={`badge ${cls}${LIVE.has(status) ? " live" : ""}`}>{text}</span>;
 }
 
 export function ConfirmDialog(props: {
@@ -74,6 +85,7 @@ export function ConfirmDialog(props: {
   confirmLabel: string;
   busy?: boolean;
   danger?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -91,7 +103,7 @@ export function ConfirmDialog(props: {
         <div className="stack">{props.children}</div>
         <div className="row" style={{ marginTop: "1rem", justifyContent: "flex-end" }}>
           <button ref={ref} onClick={props.onCancel} disabled={props.busy}>Cancel</button>
-          <button className={props.danger ? "danger" : "primary"} onClick={props.onConfirm} disabled={props.busy}>
+          <button className={props.danger ? "danger" : "primary"} onClick={props.onConfirm} disabled={props.busy || props.confirmDisabled}>
             {props.busy ? "Working…" : props.confirmLabel}
           </button>
         </div>

@@ -2,7 +2,7 @@
 import type { DiscoveryDoc, DocEndpoint, DocMethod } from "./discovery-doc";
 import type { DiscoveryDeps } from "./discovery";
 
-export type AiSource = "ai-search" | "ai-docs";
+export type AiSource = "ai-docs";
 export const MAX_ENDPOINTS = 40;
 const MAX_VERIFY = 15;
 export const DEFAULT_VERIFY_BUDGET_MS = 30_000;

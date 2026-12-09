@@ -73,6 +73,7 @@ export function NewTestPage() {
           <div>
             <label htmlFor="nt-goal">Goal</label>
             <textarea id="nt-goal" rows={5} value={goal} onChange={(e) => setGoal(e.target.value)} maxLength={2000} aria-describedby="nt-ex" />
+            <div className="hint">Don't put passwords or tokens in the goal — it's sent to the AI. If the API needs a token, you'll be asked for it when you start a run.</div>
             <div id="nt-ex" className="hint">Describe it in plain English. Examples (click to use):</div>
             <div className="examples">
               {EXAMPLES.map((ex) => (

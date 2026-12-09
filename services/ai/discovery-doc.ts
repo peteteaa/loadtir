@@ -9,8 +9,8 @@ export interface DocEndpoint {
   /** Credential requirements (alternatives); null when none are needed. */
   auth: string[] | null;
   /** Where the endpoint came from; absent means a spec. */
-  source?: "spec" | "ai-search" | "ai-docs";
-  /** ai-search/ai-docs only: true when a read-only request got a non-404 answer, null when unchecked. */
+  source?: "spec" | "ai-docs";
+  /** ai-docs only: true when a read-only request got a non-404 answer, null when unchecked. */
   verified?: boolean | null;
 }
 
@@ -36,7 +36,7 @@ export interface DiscoveryDoc {
   /** Summary of the fallback discovery (site, APIs.guru, AI), or what was tried when nothing was found. */
   searchNote?: string | null;
   /** How discovery found this doc. */
-  discoverySource?: "spec-url" | "spec-probe" | "site-link" | "apis-guru" | "ai-docs" | "ai-search" | "none";
+  discoverySource?: "spec-url" | "spec-probe" | "site-link" | "apis-guru" | "ai-docs" | "none";
   searchSources?: Array<{ title: string | null; url: string }>;
 }
 

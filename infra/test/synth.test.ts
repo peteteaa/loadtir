@@ -104,8 +104,9 @@ describe("default context", () => {
     expect(def).toContain("RunFailed");
     expect(def).toContain("ECS.AmazonECSException");
     expect(def).toContain("NoReport");
+    expect(def).toContain("LlmError"); // Reporter retries Gemini failures
     expect(run.Properties.DefinitionString).toBeDefined();
-    const plan = sms.find((m) => json(m.Properties.DefinitionString).includes("LlmError"))!;
+    const plan = sms.find((m) => m !== run && json(m.Properties.DefinitionString).includes("LlmError"))!;
     expect(plan).toBeDefined();
     expect(json(plan.Properties.DefinitionString)).toContain("MarkPlanFailed");
   });

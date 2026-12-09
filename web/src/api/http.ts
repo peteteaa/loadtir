@@ -55,7 +55,7 @@ export function createHttpApi(baseUrl: string): Api {
     createTest: (b) => request("POST", "/tests", b),
     getTest: (id) => request("GET", `/tests/${encodeURIComponent(id)}`),
     updatePlan: (id, plan) => request("PUT", `/tests/${encodeURIComponent(id)}/plan`, { plan }),
-    createRun: (id) => request("POST", `/tests/${encodeURIComponent(id)}/runs`),
+    createRun: (id, body) => request("POST", `/tests/${encodeURIComponent(id)}/runs`, body),
     getRun: (id) => request("GET", `/runs/${encodeURIComponent(id)}`),
     getRunResults: (id) => request("GET", `/runs/${encodeURIComponent(id)}/results`),
   };

@@ -1,7 +1,7 @@
 import type { ReporterInput } from "@lt/shared/contracts";
 import { ERROR_REASON_LABELS, isErrorReason } from "@lt/shared/histogram";
 import { providerFromEnv, type LlmProvider } from "@lt/shared/llm";
-import { peakRps, stepLabel, totalDurationSec } from "@lt/shared/plan";
+import { isPerStep, peakRps, stepLabel, totalPeakRps, totalDurationSec } from "@lt/shared/plan";
 
 export interface ReporterDeps {
   provider: () => LlmProvider;
@@ -46,7 +46,11 @@ export function buildReportPrompt(input: ReporterInput): string {
   const { merge } = input;
   const labels = new Map(plan.steps.map((s) => [s.id, s]));
   const stages = plan.load.stages.map((s) => `${s.durationSec}s to ${s.targetRps} rps`).join(", ");
-  const steps = plan.steps.map((s) => `- ${stepLabel(s)} (weight ${s.weight})`).join("\n");
+  const perStep = isPerStep(plan);
+  const steps = plan.steps.map((s) => `- ${stepLabel(s)}`).join("\n");
+  const peak = perStep
+    ? `peak ${peakRps(plan)} rps on each of ${plan.steps.length} steps (${totalPeakRps(plan)} rps total)`
+    : `peak ${peakRps(plan)} rps`;
   const stats = merge.steps
     .map((s) => {
       const step = labels.get(s.stepId);
@@ -57,7 +61,7 @@ export function buildReportPrompt(input: ReporterInput): string {
   const t = merge.totals;
   return [
     `<goal>\n${goal}\n</goal>`,
-    `Load shape: start ${plan.load.startRps} rps; stages: ${stages}; peak ${peakRps(plan)} rps; total duration ${totalDurationSec(plan)} s; ${plan.shards} shard(s).`,
+    `Load shape: start ${plan.load.startRps} rps; stages: ${stages}; ${peak}; total duration ${totalDurationSec(plan)} s; ${plan.shards} shard(s).`,
     `Plan title: ${plan.title}${plan.thresholds ? `\nThresholds: ${JSON.stringify(plan.thresholds)}` : ""}`,
     `Steps:\n${steps}`,
     `Totals: ${t.requests} requests, ${t.errors} errors, error rate ${pct(t.errorRate)}, ${t.rps} rps average.`,

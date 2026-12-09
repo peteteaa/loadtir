@@ -5,14 +5,46 @@
  */
 import { GoogleGenAI } from "@google/genai";
 
-/** Fast "flash" model; first named in the installed @google/genai README (v3.7.0) examples. */
-export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+/**
+ * Tried in order: when one is out of quota, overloaded or unknown, the next gets the request.
+ * Flash-Lite goes first because on the free tier it allows 500 requests a day and 15 a minute,
+ * against 20 a day and 5 a minute for Flash, and it answers faster. GEMINI_MODEL overrides the
+ * list (comma-separated).
+ */
+export const DEFAULT_GEMINI_MODELS: readonly string[] = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"];
+
+/**
+ * The planner puts Flash first: Flash-Lite answers in ~2 s but drops optional instructions, such as
+ * adding `auth.tokenRequest` for an API's login route (seen on QuickPizza, 2026-12-07). Plans are one
+ * or two calls per test, so Flash's 20 a day go a long way; after that, Lite takes over. Override
+ * with GEMINI_PLANNER_MODEL, or GEMINI_MODEL for every step.
+ */
+export const DEFAULT_PLANNER_MODELS: readonly string[] = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
+export type LlmPurpose = "default" | "planner";
+
+/** No fallback model is started with less than this left of the call's time limit. */
+const MIN_FALLBACK_MS = 5_000;
+
+/**
+ * Time held back for the next model while one is tried. An overloaded model often hangs instead of
+ * answering 503 (gemini-3.8-flash, 2026-12-09), and without a reserve it used the whole limit, so the
+ * fallback never ran. Healthy Flash plans take 5-43 s (median ~16 s), so Flash still gets 35 of 50 s.
+ */
+export const FALLBACK_RESERVE_MS = 15_000;
+
+/** How long a model that hung, was overloaded, out of quota or unknown goes to the back of the list. */
+export const MODEL_COOLDOWN_MS = 5 * 60_000;
+
+/**
+ * Model -> when it may lead again. Module-level, so a warm Lambda remembers between invocations:
+ * Step Functions' retry and the next test don't wait out a model that just hung.
+ */
+const sharedCooldowns = new Map<string, number>();
 
 export interface LlmProvider {
   generateJson(req: { system: string; prompt: string; schema: object }): Promise<unknown>;
   generateText(req: { system: string; prompt: string; maxOutputTokens?: number }): Promise<string>;
-  /** Answer with Google Search grounding; `sources` are the web pages the answer was grounded on (max 10). */
-  generateGrounded(req: { system: string; prompt: string; maxOutputTokens?: number }): Promise<{ text: string; sources: Array<{ title: string | null; url: string }> }>;
 }
 
 /** Transient provider failure (network, quota, blocked/empty response). Step Functions retries it. */
@@ -22,6 +54,12 @@ export class LlmError extends Error {
     this.name = "LlmError";
   }
 }
+
+/** A failure another model may not have: quota, overload, unknown model. Still named "LlmError". */
+class ModelUnavailable extends LlmError {}
+
+/** No answer within the model's share of the time limit. */
+class TimedOut extends ModelUnavailable {}
 
 export class LlmNotConfigured extends Error {
   constructor(message = "No Gemini API key is configured") {
@@ -38,7 +76,6 @@ export interface GenAiClientLike {
       promptFeedback?: { blockReason?: string };
       candidates?: Array<{
         finishReason?: string;
-        groundingMetadata?: { webSearchQueries?: string[]; groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> };
       }>;
       usageMetadata?: { thoughtsTokenCount?: number; candidatesTokenCount?: number };
     }>;
@@ -58,6 +95,29 @@ function isQuotaError(e: unknown): boolean {
   const status = (e as { status?: unknown } | null)?.status;
   const msg = e instanceof Error ? e.message : String(e);
   return status === 429 || status === "RESOURCE_EXHAUSTED" || /\b429\b|RESOURCE_EXHAUSTED/.test(msg);
+}
+
+function isOverloaded(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  const msg = e instanceof Error ? e.message : String(e);
+  return status === 503 || status === "UNAVAILABLE" || /\b503\b|UNAVAILABLE|overloaded/i.test(msg);
+}
+
+function isNotFound(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  const msg = e instanceof Error ? e.message : String(e);
+  return status === 404 || status === "NOT_FOUND" || /"code":\s*404|NOT_FOUND/.test(msg);
+}
+
+/**
+ * Which quota ran out, read from the quotaId in Google's error details, e.g.
+ * "GenerateRequestsPerDayPerProjectPerModel-FreeTier". The free plan allows only ~20 requests a day per model.
+ */
+export function quotaMessage(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/PerDay/i.test(msg)) return "The AI's free daily quota is used up (it resets at midnight Pacific time)";
+  if (/PerMinute/i.test(msg)) return "The AI's per-minute limit was reached; try again in a minute";
+  return "The AI provider's quota is used up; try again later";
 }
 
 /** Keywords Gemini's constrained decoding can't serve at our sizes; ajv enforces them afterwards. */
@@ -83,12 +143,61 @@ export function servingSchema(schema: unknown): unknown {
   return out;
 }
 
-export function geminiProvider(opts:{ apiKey: string; model: string; client?: GenAiClientLike; timeoutMs?: number }): LlmProvider {
+/**
+ * `cooldowns`: models that just failed are tried last until the time stored for them. providerFromEnv
+ * passes one map shared by the whole Lambda; without it, the list order is always used.
+ */
+export function geminiProvider(opts: {
+  apiKey: string;
+  model: string | readonly string[];
+  client?: GenAiClientLike;
+  timeoutMs?: number;
+  cooldowns?: Map<string, number>;
+}): LlmProvider {
   const client: GenAiClientLike = opts.client ?? (new GoogleGenAI({ apiKey: opts.apiKey }) as unknown as GenAiClientLike);
   const timeoutMs = opts.timeoutMs ?? GEMINI_TIMEOUT_MS;
+  const models = typeof opts.model === "string" ? [opts.model] : [...opts.model];
+  if (models.length === 0) throw new Error("geminiProvider needs at least one model");
+  const cooldowns = opts.cooldowns;
+
+  /** The list order, with models still cooling down moved to the back (kept as a last resort). */
+  function tryOrder(): string[] {
+    if (!cooldowns) return models;
+    const now = Date.now();
+    const cooling = (m: string) => (cooldowns.get(m) ?? 0) > now;
+    return [...models.filter((m) => !cooling(m)), ...models.filter(cooling)];
+  }
+
+  /**
+   * One request, moving down the model list on quota, overload, unknown-model errors and hangs. All
+   * attempts share one time limit, so a call still ends within `timeoutMs` (the planner's two
+   * attempts must fit in lt-ai's 120 s). Each model but the last leaves FALLBACK_RESERVE_MS of it
+   * for the next.
+   */
+  async function call(config: Record<string, unknown>, system: string, prompt: string): Promise<{ text: string; finish: string | null }> {
+    const deadline = Date.now() + timeoutMs;
+    const order = tryOrder();
+    for (let i = 0; ; i++) {
+      const model = order[i]!;
+      const next = order[i + 1];
+      const left = deadline - Date.now();
+      const own = next && left - FALLBACK_RESERVE_MS >= MIN_FALLBACK_MS ? left - FALLBACK_RESERVE_MS : left;
+      try {
+        return await callModel(model, own, config, system, prompt);
+      } catch (e) {
+        if (e instanceof ModelUnavailable) cooldowns?.set(model, Date.now() + MODEL_COOLDOWN_MS);
+        if (e instanceof ModelUnavailable && next && deadline - Date.now() >= MIN_FALLBACK_MS) {
+          console.warn(`gemini falling back: ${model} -> ${next} (${e.message})`);
+          continue;
+        }
+        // The user sees the whole call's limit, not the last model's share of it.
+        throw e instanceof TimedOut ? new LlmError(`The AI provider didn't answer within ${Math.round(timeoutMs / 1000)} s`) : e;
+      }
+    }
+  }
 
   /** `finish` is Gemini's finishReason: "STOP" when done, "MAX_TOKENS" when cut off at the output limit. */
-  async function call(config: Record<string, unknown>, system: string, prompt: string): Promise<{ text: string; finish: string | null; sources: Array<{ title: string | null; url: string }> }> {
+  async function callModel(model: string, limitMs: number, config: Record<string, unknown>, system: string, prompt: string): Promise<{ text: string; finish: string | null }> {
     const started = Date.now();
     const ctl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,14 +205,14 @@ export function geminiProvider(opts:{ apiKey: string; model: string; client?: Ge
     const timedOut = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         ctl.abort();
-        reject(new LlmError(`The AI provider didn't answer within ${Math.round(timeoutMs / 1000)} s`));
-      }, timeoutMs);
+        reject(new TimedOut(`${model} didn't answer within ${Math.round(limitMs / 1000)} s`));
+      }, limitMs);
     });
     let res;
     try {
       res = await Promise.race([
         client.models.generateContent({
-          model: opts.model,
+          model,
           contents: prompt,
           config: { systemInstruction: system, ...config, abortSignal: ctl.signal },
         }),
@@ -111,29 +220,25 @@ export function geminiProvider(opts:{ apiKey: string; model: string; client?: Ge
       ]);
     } catch (e) {
       const ms = Date.now() - started;
-      if (e instanceof LlmError) {
-        console.error(`gemini timed out: model=${opts.model} ms=${ms}`);
+      if (e instanceof TimedOut) {
+        console.error(`gemini timed out: model=${model} ms=${ms}`);
         throw e;
       }
-      console.error(`gemini request failed: model=${opts.model} ms=${ms}`, e);
-      if (config.tools && isQuotaError(e)) throw new LlmError("The AI provider's quota for Google Search is used up");
+      console.error(`gemini request failed: model=${model} ms=${ms}`, e);
+      if (isQuotaError(e)) throw new ModelUnavailable(quotaMessage(e));
+      if (isOverloaded(e)) throw new ModelUnavailable("The AI provider is overloaded right now; try again in a few minutes");
+      if (isNotFound(e)) throw new ModelUnavailable(`The AI model "${model}" isn't available`);
       throw new LlmError("The AI provider request failed");
     } finally {
       clearTimeout(timer);
     }
     const finish = res.candidates?.[0]?.finishReason ?? null;
     const u = res.usageMetadata;
-    const gm = res.candidates?.[0]?.groundingMetadata;
-    const sources: Array<{ title: string | null; url: string }> = [];
-    for (const c of gm?.groundingChunks ?? []) {
-      if (c.web?.uri && sources.length < 10) sources.push({ title: c.web.title ?? null, url: c.web.uri });
-    }
     // Thinking tokens count against maxOutputTokens, so log both: a MAX_TOKENS finish with most of
     // the budget spent thinking means the limit is too low, not that the answer was long.
     console.log(
-      `gemini answered: model=${opts.model} ms=${Date.now() - started} finish=${finish ?? "?"} ` +
-        `thinking_tokens=${u?.thoughtsTokenCount ?? 0} answer_tokens=${u?.candidatesTokenCount ?? 0} chars=${res.text?.length ?? 0}` +
-        (config.tools ? ` search_queries=${gm?.webSearchQueries?.length ?? 0} sources=${sources.length}` : ""),
+      `gemini answered: model=${model} ms=${Date.now() - started} finish=${finish ?? "?"} ` +
+        `thinking_tokens=${u?.thoughtsTokenCount ?? 0} answer_tokens=${u?.candidatesTokenCount ?? 0} chars=${res.text?.length ?? 0}`,
     );
     const block = res.promptFeedback?.blockReason;
     if (block) throw new LlmError(`The AI provider blocked the request (${block})`);
@@ -141,7 +246,7 @@ export function geminiProvider(opts:{ apiKey: string; model: string; client?: Ge
     if (!text || !text.trim()) {
       throw new LlmError(finish === "MAX_TOKENS" ? "The AI used its whole output limit before answering" : "The AI provider returned an empty response");
     }
-    return { text, finish, sources };
+    return { text, finish };
   }
 
   return {
@@ -158,10 +263,6 @@ export function geminiProvider(opts:{ apiKey: string; model: string; client?: Ge
         throw new LlmError(finish === "MAX_TOKENS" ? "The AI's JSON reply was cut off at its output limit" : "The AI provider returned malformed JSON");
       }
     },
-    async generateGrounded({ system, prompt, maxOutputTokens }) {
-      const { text, sources } = await call({ tools: [{ googleSearch: {} }], maxOutputTokens: maxOutputTokens ?? 8192 }, system, prompt);
-      return { text, sources };
-    },
     async generateText({ system, prompt, maxOutputTokens }) {
       const { text, finish } = await call(maxOutputTokens ? { maxOutputTokens } : {}, system, prompt);
       // Say so rather than end mid-sentence with no explanation.
@@ -170,8 +271,19 @@ export function geminiProvider(opts:{ apiKey: string; model: string; client?: Ge
   };
 }
 
-export function providerFromEnv(env: Record<string, string | undefined> = process.env): LlmProvider {
+export function providerFromEnv(env: Record<string, string | undefined> = process.env, purpose: LlmPurpose = "default"): LlmProvider {
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) throw new LlmNotConfigured();
-  return geminiProvider({ apiKey, model: env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL });
+  return geminiProvider({ apiKey, model: modelsFromEnv(env, purpose), cooldowns: sharedCooldowns });
+}
+
+/**
+ * The models to try, in order, from comma-separated env lists. The planner reads GEMINI_PLANNER_MODEL,
+ * then GEMINI_MODEL, then DEFAULT_PLANNER_MODELS; everything else reads GEMINI_MODEL, then
+ * DEFAULT_GEMINI_MODELS. Blank values count as unset.
+ */
+export function modelsFromEnv(env: Record<string, string | undefined> = process.env, purpose: LlmPurpose = "default"): string[] {
+  const list = (v: string | undefined) => (v ?? "").split(",").map((m) => m.trim()).filter(Boolean);
+  const candidates = purpose === "planner" ? [list(env.GEMINI_PLANNER_MODEL), list(env.GEMINI_MODEL)] : [list(env.GEMINI_MODEL)];
+  return candidates.find((c) => c.length > 0) ?? [...(purpose === "planner" ? DEFAULT_PLANNER_MODELS : DEFAULT_GEMINI_MODELS)];
 }

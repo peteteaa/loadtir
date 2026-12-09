@@ -1,5 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { userMessage } from "./errors";
+import { reportErrorMessage, userMessage } from "./errors";
+
+describe("reportErrorMessage", () => {
+  const lambdaCause = (errorType: string, errorMessage: string) =>
+    JSON.stringify({ errorType, errorMessage, trace: ["LlmError: x", "    at r (/Users/someone/loadtester/packages/shared/src/llm.ts:120:13)"] });
+
+  it("keeps our LlmError message and drops the stack trace", () => {
+    const msg = reportErrorMessage({ Error: "LlmError", Cause: lambdaCause("LlmError", "The AI's free daily quota is used up (it resets at midnight Pacific time)") });
+    expect(msg).toBe("The AI's free daily quota is used up (it resets at midnight Pacific time)");
+    expect(msg).not.toMatch(/trace|\/Users|llm\.ts/);
+  });
+  it("timeouts read as a slow AI", () => {
+    expect(reportErrorMessage({ Error: "Sandbox.Timedout", Cause: '{"errorMessage":"Task timed out after 120.00 seconds"}' })).toBe("The AI took too long to write the report");
+    expect(reportErrorMessage({ Error: "States.Timeout", Cause: "" })).toBe("The AI took too long to write the report");
+  });
+  it("anything else shows only a sanitized error name, never the Cause", () => {
+    const msg = reportErrorMessage({ Error: "TypeError", Cause: lambdaCause("TypeError", "secret internals at /var/task/index.js") });
+    expect(msg).toBe("The report step failed (TypeError)");
+    expect(reportErrorMessage({ Error: "<script>", Cause: "" })).toBe("The report step failed (script)");
+  });
+});
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});

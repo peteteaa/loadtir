@@ -9,31 +9,29 @@ export function RequireAuth() {
   const [busy, setBusy] = useState(false);
   if (!user) return <Navigate to="/signin" replace />;
   return (
-    <>
+    <div className="app">
       <header className="topbar">
-        <div className="topbar-inner">
-          <Link to="/" className="brand">LoadTester</Link>
-          <nav className="nav" aria-label="Main">
-            <NavLink to="/" end>Tests</NavLink>
-            <NavLink to="/targets">Targets</NavLink>
-          </nav>
-          <span className="spacer" />
-          <span className="user">{user.email}</span>
-          <button
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              await auth.signOut();
-              navigate("/signin", { replace: true });
-            }}
-          >
-            Sign out
-          </button>
-        </div>
+        <Link to="/" className="brand">LoadTester</Link>
+        <nav className="nav" aria-label="Main">
+          <NavLink to="/" end><span className="lbl"><span aria-hidden="true">{"✎\uFE0E"}</span>Tests</span></NavLink>
+          <NavLink to="/targets"><span className="lbl"><span aria-hidden="true">{"⚑\uFE0E"}</span>Targets</span></NavLink>
+        </nav>
+        <span className="user">{user.email}</span>
+        <button
+          className="signout"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            await auth.signOut();
+            navigate("/signin", { replace: true });
+          }}
+        >
+          Sign out
+        </button>
       </header>
       <main>
         <Outlet />
       </main>
-    </>
+    </div>
   );
 }

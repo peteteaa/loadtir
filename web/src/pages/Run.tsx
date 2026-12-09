@@ -7,14 +7,30 @@ import { isOverflow } from "@lt/shared/histogram";
 import { api, ApiRequestError, toErrorInfo } from "../api";
 import { Histogram, PercentileChart } from "../components/charts";
 import { Markdown } from "../components/Markdown";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { ErrorBox, RunBadge, Spinner } from "../components/ui";
 import { formatDuration, formatInt, formatMs, formatPercent } from "../lib/format";
 import { startPolling } from "../lib/poll";
+import { normalizeResults } from "../lib/results";
 import { checkThresholds } from "../lib/thresholds";
 
 type Err = { message: string; details: string[] } | null;
 const STAGES: RunStatus[] = ["queued", "running", "merging", "reporting", "completed"];
 const isTerminal = (s: RunStatus) => s === "completed" || s === "failed";
+/** Results requests retried before giving up: about 40 s of backoff (2 s growing to 15 s). */
+const RESULT_TRIES = 6;
+/** Worth retrying: results not written yet (404), a server or gateway error, or no connection. */
+const retryable = (e: unknown) => !(e instanceof ApiRequestError) || e.status === 0 || e.status === 404 || e.status === 429 || e.status >= 500;
+
+/** The plan's length in seconds, or 0 when the stored plan is malformed (the progress bar then stays empty). */
+function plannedSec(plan: RunDetailDto["plan"]): number {
+  try {
+    const n = totalDurationSec(plan);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function RunPage() {
   const { id = "" } = useParams();
@@ -24,6 +40,7 @@ export function RunPage() {
   const [resultsError, setResultsError] = useState<Err>(null);
   const [now, setNow] = useState(() => Date.now());
   const [reloadKey, setReloadKey] = useState(0);
+  const [resultsKey, setResultsKey] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -54,17 +71,33 @@ export function RunPage() {
     return () => clearInterval(t);
   }, [status]);
 
+  // Results can lag the "completed" status or hit a blip: retry with backoff, then offer a button.
+  const totals = run?.totals ?? null;
   useEffect(() => {
     if (status !== "completed") return;
     let live = true;
-    api.getRunResults(id).then(
-      (r) => live && (setResults(r), setResultsError(null)),
-      (e) => live && setResultsError(toErrorInfo(e)),
-    );
+    let tries = 0;
+    setResultsError(null);
+    const stop = startPolling(async () => {
+      try {
+        const r = await api.getRunResults(id);
+        if (live) setResults(normalizeResults(r, totals));
+        return "stop";
+      } catch (e) {
+        if (!live) return "stop";
+        if (++tries >= RESULT_TRIES || !retryable(e)) {
+          setResultsError(toErrorInfo(e));
+          return "stop";
+        }
+        throw e;
+      }
+    });
     return () => {
       live = false;
+      stop();
     };
-  }, [id, status, reloadKey]);
+    // totals only seeds a fallback, so a change to it doesn't refetch.
+  }, [id, status, reloadKey, resultsKey]);
 
   if (!run) {
     return error ? (
@@ -77,9 +110,9 @@ export function RunPage() {
     );
   }
 
-  const planned = totalDurationSec(run.plan);
+  const planned = plannedSec(run.plan);
   const elapsed = run.startedAt ? Math.max(0, (now - new Date(run.startedAt).getTime()) / 1000) : 0;
-  const pct = Math.min(99, (elapsed / planned) * 100);
+  const pct = planned > 0 ? Math.min(99, (elapsed / planned) * 100) : 0;
 
   return (
     <>
@@ -111,9 +144,18 @@ export function RunPage() {
 
       {run.status === "completed" && (
         <>
-          <ErrorBox error={resultsError} title="Could not load results" />
+          {resultsError && !results && (
+            <>
+              <ErrorBox error={resultsError} title="Could not load results" />
+              <div className="row"><button onClick={() => setResultsKey((k) => k + 1)}>Retry</button></div>
+            </>
+          )}
           {!results && !resultsError && <Spinner label="Loading results…" />}
-          {results && <Results run={run} results={results} />}
+          {results && (
+            <ErrorBoundary what="the results">
+              <Results run={run} results={results} />
+            </ErrorBoundary>
+          )}
         </>
       )}
     </>
@@ -165,7 +207,7 @@ function Results({ run, results }: { run: RunDetailDto; results: RunResultsDto }
 
       <div className="card">
         <h2>Latency percentiles</h2>
-        <PercentileChart steps={results.steps} />
+        {results.steps.length ? <ErrorBoundary what="the percentile chart"><PercentileChart steps={results.steps} /></ErrorBoundary> : <p className="muted">No steps reported results.</p>}
       </div>
 
       <div className="card stack">
@@ -173,15 +215,19 @@ function Results({ run, results }: { run: RunDetailDto; results: RunResultsDto }
         {results.steps.map((s) => (
           <div key={s.stepId}>
             <h3 className="mono">{s.label}</h3>
-            <Histogram step={s} boundsMs={results.bucketBoundsMs} />
+            <ErrorBoundary what={`the histogram for ${s.label}`}>
+              {s.requests > 0 ? <Histogram step={s} boundsMs={results.bucketBoundsMs} /> : <p className="muted small">No requests completed for this step.</p>}
+            </ErrorBoundary>
           </div>
         ))}
       </div>
 
       <div className="card">
         <h2>AI report</h2>
-        {run.reportError && <div className="alert error" role="alert">The AI report failed ({run.reportError}). The results above are still valid.</div>}
-        {run.reportMd ? <Markdown md={run.reportMd} /> : !run.reportError && <p className="muted">No report was generated.</p>}
+        {run.reportError && <div className="alert error" role="alert">The AI report failed: {run.reportError.replace(/\.$/, "")}. The results above are still valid.</div>}
+        <ErrorBoundary what="the AI report">
+          {run.reportMd ? <Markdown md={run.reportMd} /> : !run.reportError && <p className="muted">No report was generated.</p>}
+        </ErrorBoundary>
       </div>
     </>
   );

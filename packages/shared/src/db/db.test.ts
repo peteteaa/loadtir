@@ -205,6 +205,24 @@ describe("runs: creation and caps", () => {
     expect(input).toEqual({ runId: run.id });
   });
 
+  it("rejects a run of a plan that uses {{token}} unless a token is being supplied, before inserting", async () => {
+    const target = await createTarget(db.pool, alice, restTarget);
+    const { test } = await insertTest(db.pool, alice, target.id, "goal");
+    const plan = restPlan({
+      steps: [{ id: "me", kind: "http", method: "GET", path: "/me", headers: { Authorization: "Bearer {{token}}" }, weight: 1 }],
+      auth: { instructions: "Paste a bearer token." },
+    });
+    await savePlan(db.pool, test.id, plan, null);
+    await expect(createRun(db.pool, alice, test.id)).rejects.toMatchObject({
+      status: 400,
+      message: "authToken: required, because this plan uses {{token}}",
+    });
+    await expect(createRun(db.pool, alice, test.id, { hasAuthToken: false })).rejects.toMatchObject({ status: 400 });
+    expect((await db.pool.query("select count(*)::int as n from runs")).rows[0].n).toBe(0);
+    const { run } = await createRun(db.pool, alice, test.id, { hasAuthToken: true });
+    expect(run.status).toBe("queued");
+  });
+
   it("allows one active run per user", async () => {
     const { testId } = await readyTest();
     const { run } = await createRun(db.pool, alice, testId);

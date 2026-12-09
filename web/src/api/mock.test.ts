@@ -110,6 +110,24 @@ describe("tests and plans", () => {
     expect(ok.planSource).toBe("user");
   });
 
+  it("accepts rateScope, rejects a perStep total over the cap, and simulates equal per-step results", async () => {
+    const { api, advance } = setup();
+    advance(PLANNING_MS);
+    const base = (await api.getTest("tst_ready")).plan!;
+    const perStep = { ...base, load: { ...base.load, maxVUs: 100, rateScope: "perStep" as const } };
+    const ok = await api.updatePlan("tst_ready", perStep);
+    expect(ok.plan?.load.rateScope).toBe("perStep");
+    const run = await api.createRun("tst_ready");
+    advance(RUN_TIMELINE.reporting);
+    const res = await api.getRunResults(run.id);
+    const counts = res.steps.map((s) => s.requests);
+    expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(1);
+    const over = { ...perStep, load: { ...perStep.load, startRps: 0, stages: [{ durationSec: 10, targetRps: 400 }] } };
+    const e = await rejects(api.updatePlan("tst_ready", over));
+    expect(e.status).toBe(400);
+    expect(e.details.join(" ")).toMatch(/rps limit/);
+  });
+
   it("lets a failed plan be fixed by hand", async () => {
     const { api } = setup();
     const ok = await api.updatePlan("tst_failed_plan", starterPlan("mcp"));
@@ -195,5 +213,32 @@ describe("runs", () => {
     expect((await rejects(api.deleteTarget("tgt_demo_shop"))).status).toBe(409);
     advance(RUN_TIMELINE.reporting);
     await api.deleteTarget("tgt_demo_shop");
+  });
+});
+
+describe("run-time auth token", () => {
+  async function tokenTest() {
+    const ctx = setup();
+    const plan = structuredClone(starterPlan("rest")) as any;
+    const step = plan.steps.find((x: any) => x.kind === "http");
+    step.headers = { Authorization: "Bearer {{token}}" };
+    await ctx.api.updatePlan("tst_ready", plan);
+    return ctx;
+  }
+  it("rejects a token plan without a token (400)", async () => {
+    const { api } = await tokenTest();
+    const e = await rejects(api.createRun("tst_ready"));
+    expect(e.status).toBe(400);
+    expect(e.message).toMatch(/authToken: required/);
+    expect((await rejects(api.createRun("tst_ready", { authToken: "  " }))).status).toBe(400);
+  });
+  it("accepts a token plan with a token and does not keep it", async () => {
+    const { api } = await tokenTest();
+    const run = await api.createRun("tst_ready", { authToken: "s3cret-token" });
+    expect(JSON.stringify(await api.getRun(run.id))).not.toContain("s3cret-token");
+  });
+  it("leaves plans without {{token}} unchanged", async () => {
+    const { api } = setup();
+    expect((await api.createRun("tst_ready")).status).toBe("queued");
   });
 });

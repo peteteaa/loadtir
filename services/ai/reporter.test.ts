@@ -37,7 +37,7 @@ const input: ReporterInput = {
 describe("reporter", () => {
   it("prompts with the goal, shape and per-step stats", async () => {
     let seen: { system: string; prompt: string } | undefined;
-    const provider: LlmProvider = { generateJson: async () => ({}), generateGrounded: async () => ({ text: "", sources: [] }), generateText: async (r) => ((seen = r), "# Report") };
+    const provider: LlmProvider = { generateJson: async () => ({}), generateText: async (r) => ((seen = r), "# Report") };
     const out = await makeHandler(() => ({ provider: () => provider }))(input);
     expect(out).toEqual({ reportMd: "# Report" });
     const p = seen!.prompt;
@@ -57,7 +57,7 @@ describe("reporter", () => {
 
   it("lists each step's error breakdown, biggest first, and says when it isn't recorded", async () => {
     let seen: { system: string; prompt: string } | undefined;
-    const provider: LlmProvider = { generateJson: async () => ({}), generateGrounded: async () => ({ text: "", sources: [] }), generateText: async (r) => ((seen = r), "# Report") };
+    const provider: LlmProvider = { generateJson: async () => ({}), generateText: async (r) => ((seen = r), "# Report") };
     const withErrors: ReporterInput = {
       ...input,
       merge: {
@@ -83,7 +83,7 @@ describe("reporter", () => {
 
   it("propagates provider errors", async () => {
     await expect(makeHandler(() => ({ provider: () => providerFromEnv({}) }))(input)).rejects.toBeInstanceOf(LlmNotConfigured);
-    const failing: LlmProvider = { generateJson: async () => ({}), generateGrounded: async () => ({ text: "", sources: [] }), generateText: async () => { throw new LlmError("x"); } };
+    const failing: LlmProvider = { generateJson: async () => ({}), generateText: async () => { throw new LlmError("x"); } };
     await expect(makeHandler(() => ({ provider: () => failing }))(input)).rejects.toBeInstanceOf(LlmError);
   });
 });

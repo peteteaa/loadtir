@@ -1,6 +1,6 @@
 /**
  * Run discovery locally and print what the planner would see. Same code and the same
- * private-address block as lt-ai; no AWS. A target with no spec also gets the site and APIs.guru lookups; with GEMINI_API_KEY set it also gets AI docs reading and the web-search fallback.
+ * private-address block as lt-ai; no AWS. A target with no spec also gets the site and APIs.guru lookups; with GEMINI_API_KEY set it also gets AI docs reading (no web-search fallback).
  *
  *   npx tsx services/ai/discover-cli.ts <baseUrl> [specUrl]        # REST (spec optional)
  *   npx tsx services/ai/discover-cli.ts --mcp <mcpUrl>             # MCP server
@@ -47,7 +47,7 @@ try {
       console.log(`${eps.length} endpoint(s)${doc.truncated ? " (truncated)" : ""}:`);
       for (const e of eps) {
         const flags = [
-          e.source === "ai-search" || e.source === "ai-docs" ? `verified: ${e.verified === null || e.verified === undefined ? "no (unchecked)" : e.verified}` : null,
+          e.source === "ai-docs" ? `verified: ${e.verified === null || e.verified === undefined ? "no (unchecked)" : e.verified}` : null,
           e.auth ? `auth: ${e.auth.join(" OR ")}` : null,
           e.requestBody ? `body: ${e.requestBody.contentType}${e.requestBody.json ? "" : " (NOT JSON: can't be load-tested)"}` : null,
           e.parameters.some((p) => p.in === "header") ? `headers: ${e.parameters.filter((p) => p.in === "header").map((p) => p.name).join(", ")}` : null,

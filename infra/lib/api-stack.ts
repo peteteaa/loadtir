@@ -66,8 +66,11 @@ export class ApiStack extends Stack {
         API_FN: apiFn.functionName,
         ENGINE_FN: engine.engineFn.functionName,
         RUN_SM_ARN: engine.runStateMachine.stateMachineArn,
+        DATA_BUCKET: data.dataBucket.bucketName,
       },
     });
+    // The run's auth token is parked here until render-script (in the VPC) reads and deletes it.
+    data.dataBucket.grantPut(approveRun, "runs/*");
     apiFn.grantInvoke(approveRun);
     engine.engineFn.grantInvoke(approveRun);
     engine.runStateMachine.grantStartExecution(approveRun);

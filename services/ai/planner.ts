@@ -1,7 +1,7 @@
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { PlannerInput, PlannerResult } from "@lt/shared/contracts";
 import { providerFromEnv, type LlmProvider } from "@lt/shared/llm";
-import { CAPS, PLAN_SCHEMA, validatePlan, type Plan } from "@lt/shared/plan";
+import { CAPS, PLAN_SCHEMA, planNeedsToken, validatePlan, type Plan, type PlanAuth } from "@lt/shared/plan";
 import type { DocEndpoint, DocMethod } from "./discovery-doc";
 import type { DiscoveryDoc } from "./discovery-doc";
 import { planInvalid } from "./errors";
@@ -20,16 +20,21 @@ Rules:
 - "targetKind" must equal the target kind given below, and "version" is 1.
 - Use only the endpoints (or MCP tools) listed in the discovery data, plus any requests the goal names explicitly as METHOD /path. Never invent others.
 - HTTP step paths must be concrete and start with "/": fill path parameters with plausible example values (for example /products/7), and put query parameters in "query", not in the path.
+- Any status outside 200-399 counts as an error in the results, so a lookup of a record that doesn't exist (a made-up user name or ID) only measures 404s. Prefer list, search and summary endpoints, and endpoints with no path parameters. For a path parameter, use a value from the discovery data's examples when there is one; when you have to guess an ID, say in "notes" that it must exist.
 - Prefer read-heavy traffic. Do not use DELETE or other destructive calls unless the goal explicitly asks for them.
-- For POST, PUT and PATCH steps always include a realistic JSON "body": use the discovery requestBody example when there is one; otherwise, if you know this public API, use its real request shape; otherwise draft plausible fields from the path, the endpoint summary and the goal. Include headers the goal gives (such as an auth token) on the steps that need them. Set "expectStatus" only when you know success isn't 200-399 (for example [201] for a create that returns 201). Mention any body or header you drafted rather than took from the spec in "notes", so the user checks it before running.
-- Endpoints with "auth" need credentials. If the goal gives a token or key, add it the way "auth" describes (a header, or a query parameter) to every step that needs it. If the goal gives none, still plan those steps, but say in "notes" which steps need credentials and exactly which header to add. Never invent a real-looking token.
-- Endpoints with "source" "ai-search" or "ai-docs" were read from web pages by an AI, not from a spec. Prefer ones with "verified": true. If you use any with "verified": null, list them in "notes" as unverified so the user checks them.
+- For POST, PUT and PATCH steps always include a realistic JSON "body": use the discovery requestBody example when there is one; otherwise, if you know this public API, use its real request shape; otherwise draft plausible fields from the path, the endpoint summary and the goal. Non-secret headers the goal gives can still be included on the steps that need them. Set "expectStatus" only when you know success isn't 200-399 (for example [201] for a create that returns 201). Mention any body or header you drafted rather than took from the spec in "notes", so the user checks it before running.
+- Never copy a token, key or password from the goal into the plan. Where a step needs credentials, put {{token}} in the header or query parameter the endpoint's "auth" describes, in the exact format it needs, for example "Authorization": "Bearer {{token}}", "Authorization": "Token {{token}}", "X-API-Key": "{{token}}", or query {"api_key": "{{token}}"}. {{token}} is the only placeholder allowed and it never goes in a body. The user types the real token in when the run starts.
+- {{token}} is one value, so every step that uses it must use the same auth scheme. If the endpoints you'd pick use different schemes (for example an API key header on some and an OAuth Bearer token on others), use the scheme most of them share, preferring an API key, and leave out steps that only accept another scheme. Endpoints whose discovery data lists no auth get no auth header.
+- When any step uses {{token}}, add "auth": {"instructions": ...} to the plan: one or two sentences on what token is needed and where it goes. If the discovery data has an endpoint that issues tokens (a login, sign-in or token route), also add "tokenRequest" inside "auth": its "method" and "path", a "body" with its request fields where credentials are <UPPER_SNAKE> placeholders such as <USERNAME> and <PASSWORD> (never real values), and "tokenField", the dot path of the token in its JSON response (for example "token" or "access_token"). Don't add the token endpoint as a load step unless the goal asks to load-test login.
+- Endpoints with "source" "ai-docs" were read from the target's web pages by an AI, not from a spec. Prefer ones with "verified": true. If you use any with "verified": null, list them in "notes" as unverified so the user checks them.
 - Fill required header parameters in "headers" with plausible values.
 - LoadTester only sends JSON bodies: don't use endpoints whose requestBody has "json": false (forms, file uploads).
-- Weights (1..100) reflect a realistic traffic mix.
+- Weights are not used: set "weight": 1 on every step.
+- By default "load" rps is the TOTAL across all steps, split evenly between the steps (each step gets rate / number of steps). If the goal asks for a rate on each endpoint (for example "100 rps per endpoint" or "each endpoint at 50 rps"), set "load.rateScope": "perStep": every step then gets the full rate on its own. In that mode the total (rate × number of steps) must stay within the rps limit. Otherwise leave "rateScope" out.
 - Load stages ramp up to the goal's target rate and then hold it. Stay within the hard limits below.
 - Hard limits: at most ${CAPS.maxRps} rps, ${CAPS.maxVUs} VUs, ${CAPS.maxDurationSec} seconds total, ${CAPS.maxShards} shards, ${CAPS.maxSteps} steps, ${CAPS.maxStages} stages.
-- "shards": about 1 per 125 rps of peak load, at least 1, at most ${CAPS.maxShards}. "maxVUs" must be at least "shards".
+- If the goal asks for more than these limits allow (for example 500 rps on each of 20 endpoints), scale it down to the most that fits instead of going over, and say in "notes" what the goal asked for, what the plan uses instead, and that the limit is why.
+- "shards": about 1 per 125 rps of total peak load (the rate, times the number of steps when "rateScope" is "perStep"), at least 1, at most ${CAPS.maxShards}. "maxVUs" must be at least "shards"; with "rateScope": "perStep" it must be at least shards × number of steps.
 - "title" is short (a few words). Use "notes" for brief assumptions.`;
 
 export type GoalEndpoint = { method: HttpMethod; path: string };
@@ -87,11 +92,18 @@ function pathMatches(template: string, path: string): boolean {
 /** Cross-check a schema-valid plan against what discovery found. */
 export function checkAgainstDiscovery(plan: Plan, doc: DiscoveryDoc, extra: GoalEndpoint[] = []): string[] {
   const errors: string[] = [];
+  const trim = (x: string) => x.replace(/(.)\/+$/, "$1");
+  const find = (method: string, rawPath: string) => {
+    const path = rawPath.split(/[?#]/)[0]!.replace(/(.)\/+$/, "$1");
+    return [...(doc.endpoints ?? []), ...extra].filter((e) => e.method === method && pathMatches(trim(e.path), path));
+  };
+  const tr = plan.auth?.tokenRequest;
+  if (tr && find(tr.method, tr.path).length === 0) {
+    errors.push(`/auth/tokenRequest: ${tr.method} ${tr.path} isn't in the discovery data or the goal`);
+  }
   plan.steps.forEach((step, i) => {
     if (step.kind === "http") {
-      const path = step.path.split(/[?#]/)[0]!.replace(/(.)\/+$/, "$1");
-      const trim = (x: string) => x.replace(/(.)\/+$/, "$1");
-      const matches = [...(doc.endpoints ?? []), ...extra].filter((e) => e.method === step.method && pathMatches(trim(e.path), path));
+      const matches = find(step.method, step.path);
       if (matches.length === 0) {
         errors.push(`/steps/${i}: ${step.method} ${step.path} is not an endpoint in the discovery data or the goal`);
       } else {
@@ -106,6 +118,68 @@ export function checkAgainstDiscovery(plan: Plan, doc: DiscoveryDoc, extra: Goal
     }
   });
   return errors;
+}
+
+const LOGIN_WORD = /(^|[/_-])(login|log-in|signin|sign-in|sign_in|token|tokens)([/_-]|$)/i;
+const NOT_LOGIN = /logout|log-out|signout|sign-out|refresh|revoke|csrf|register|signup|sign-up|verify|reset|forgot/i;
+
+/**
+ * The spec's login endpoint, when the token curl can show it: a POST that came from the spec itself
+ * (not read off web pages by an AI), whose path names a login or token route, with a JSON body.
+ * User logins win over admin ones.
+ */
+export function specLoginEndpoint(doc: DiscoveryDoc): DocEndpoint | null {
+  const found = (doc.endpoints ?? []).filter(
+    (e) =>
+      (e.source ?? "spec") === "spec" &&
+      e.method === "POST" &&
+      !e.path.includes("{") &&
+      LOGIN_WORD.test(e.path) &&
+      !NOT_LOGIN.test(e.path) &&
+      e.requestBody?.json === true,
+  );
+  found.sort((a, b) => Number(/admin/i.test(a.path)) - Number(/admin/i.test(b.path)));
+  return found[0] ?? null;
+}
+
+/** The spec example's field names, each with an <UPPER_SNAKE> placeholder. Never real values. */
+function placeholderBody(example: unknown): Record<string, string> | undefined {
+  if (!example || typeof example !== "object" || Array.isArray(example)) return undefined;
+  const keys = Object.keys(example).filter((k) => /^[A-Za-z0-9_.-]{1,64}$/.test(k)).slice(0, 10);
+  if (keys.length === 0) return undefined;
+  const snake = (k: string) => k.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_").toUpperCase();
+  return Object.fromEntries(keys.map((k) => [k, `<${snake(k)}>`]));
+}
+
+/**
+ * The token curl in the web app is built from `auth.tokenRequest`, so it shows only when the spec has
+ * a login endpoint. This makes that true whatever the model wrote: it keeps the model's tokenRequest
+ * when it names the spec's login endpoint, builds one from the spec when the model left it out or
+ * named another route, and removes it when the plan needs no token or the spec has no login endpoint.
+ */
+export function settleTokenRequest(plan: Plan, doc: DiscoveryDoc): Plan {
+  const withoutTokenRequest = (): Plan => {
+    if (!plan.auth?.tokenRequest) return plan;
+    const auth = { ...plan.auth };
+    delete auth.tokenRequest;
+    return { ...plan, auth };
+  };
+  const login = planNeedsToken(plan) ? specLoginEndpoint(doc) : null;
+  const current = plan.auth?.tokenRequest;
+  if (!login) return withoutTokenRequest();
+  const trim = (p: string) => p.split(/[?#]/)[0]!.replace(/(.)\/+$/, "$1");
+  if (current && current.method === "POST" && trim(current.path) === trim(login.path)) return plan;
+  const body = placeholderBody(login.requestBody?.example);
+  const tokenRequest: NonNullable<PlanAuth["tokenRequest"]> = {
+    method: "POST",
+    path: login.path,
+    ...(body ? { body } : {}),
+    tokenField: current?.tokenField ?? "token",
+  };
+  const instructions = plan.auth?.instructions ?? `Get a token from POST ${login.path}, then enter it when the run starts.`;
+  const settled: Plan = { ...plan, auth: { ...plan.auth, instructions, tokenRequest } };
+  // Spec paths are outside input: if one doesn't fit the plan schema, show no curl rather than fail.
+  return validatePlan(settled, { targetKind: plan.targetKind }).ok ? settled : withoutTokenRequest();
 }
 
 export function makeHandler(deps: () => PlannerDeps) {
@@ -132,8 +206,13 @@ export function makeHandler(deps: () => PlannerDeps) {
         schema: PLAN_SCHEMA,
       });
       const v = validatePlan(value, { targetKind: input.target.kind });
-      errors = v.ok ? checkAgainstDiscovery(v.plan, doc, named) : v.errors;
-      if (v.ok && errors.length === 0) return { plan: v.plan, attempts: attempt };
+      if (!v.ok) {
+        errors = v.errors;
+        continue;
+      }
+      const settled = settleTokenRequest(v.plan, doc);
+      errors = checkAgainstDiscovery(settled, doc, named);
+      if (errors.length === 0) return { plan: settled, attempts: attempt };
     }
     throw planInvalid(`The AI's plan didn't pass validation: ${errors.slice(0, 5).join("; ")}`);
   };
@@ -144,7 +223,7 @@ export const defaultDeps = (): PlannerDeps => {
   if (cached) return cached;
   const bucket = process.env.DATA_BUCKET;
   if (!bucket) throw new Error("DATA_BUCKET is not set");
-  cached = { s3: new S3Client({}) as PlannerDeps["s3"], bucket, provider: () => providerFromEnv() };
+  cached = { s3: new S3Client({}) as PlannerDeps["s3"], bucket, provider: () => providerFromEnv(process.env, "planner") };
   return cached;
 };
 

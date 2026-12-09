@@ -53,8 +53,7 @@ describe("apisGuruDiscover", () => {
     };
     const A = "https://api.apis.guru/specs/a.json";
     const B = "https://api.apis.guru/specs/b.json";
-    const C = "https://api.apis.guru/specs/c.json";
-
+    
     it("1. key provider:hostname", async () => {
       const r = await run({ "example.com:other": api(A, { "x-serviceName": "api" }), "example.com:api.example.com": api(B) }, { [A]: SPEC, [B]: SPEC });
       expect(r.note).toContain("example.com:api.example.com");

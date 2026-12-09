@@ -164,7 +164,7 @@ describe.skipIf(!hasK6 || !hasDemo)("k6 against the demo target", () => {
       ).length;
       const stats = result.steps.find((s) => s.stepId === step.id)!;
       expect(stats.errors, `errors for ${step.id}`).toBe(wireErrors);
-      expect(stats.errors).toBe(0);
+      expect(stats.errors, `errors for ${step.id} (statuses ${JSON.stringify(Object.fromEntries(Object.entries(stats.errorReasons ?? {}).filter(([, n]) => n)))})`).toBe(0);
     }
     expectReasonsSumToErrors(result);
 
@@ -204,6 +204,30 @@ describe.skipIf(!hasK6 || !hasDemo)("k6 against the demo target", () => {
     expect(initialize.length).toBeLessThanOrEqual(summaries[0]!.k6.vusMax);
     expect(initialize.every((p) => p.status === "200")).toBe(true);
   }, 120_000);
+
+  it("REST perStep: every step gets the full rate on its own", async () => {
+    const plan: Plan = {
+      version: 1,
+      title: "Demo per-step rate",
+      targetKind: "rest",
+      shards: 1,
+      load: { startRps: 10, stages: [{ durationSec: 6, targetRps: 10 }], maxVUs: 20, rateScope: "perStep" },
+      steps: [
+        { id: "list", kind: "http", method: "GET", path: "/products", query: { limit: "10" }, weight: 90 },
+        { id: "get", kind: "http", method: "GET", path: "/products/7", weight: 1 },
+      ],
+    };
+    const { summaries, raw } = await runShards(plan, urls[0]!, "rest");
+    const result = expectHistogramsMatchRaw(plan, summaries, raw);
+    // 10 rps x 6 s = 60 per step (not 60 split by weight, which would give ~54 / ~1).
+    const counts = Object.fromEntries(result.steps.map((s) => [s.stepId, s.requests]));
+    console.log("perStep counts", JSON.stringify(counts));
+    for (const step of plan.steps) {
+      expect(counts[step.id], `requests for ${step.id}`).toBeGreaterThan(60 * 0.85);
+      expect(counts[step.id], `requests for ${step.id}`).toBeLessThan(60 * 1.15);
+    }
+    for (const s of result.steps) expect(s.errors, `errors for ${s.stepId}`).toBe(0);
+  }, 60_000);
 
   it("refuses a public hostname that resolves to a private address (DNS rebinding)", async (ctx) => {
     // 127.0.0.1.nip.io is public DNS for 127.0.0.1, where the demo target really is listening.

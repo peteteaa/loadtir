@@ -2,7 +2,7 @@ import type { RunDetailDto, RunResultsDto, RunSummaryDto, RunTotals, StepResultD
 import { ACTIVE_RUN_STATUSES, type Caller, type MergeResult, type ReportResult, type RunInput, type RunStatus, type TestStatus } from "../contracts";
 import { AppError, isUuid, notFound } from "../errors";
 import { BUCKET_BOUNDS_MS, BUCKET_COUNT, type StepCounts } from "../histogram";
-import { CAPS, totalDurationSec, validatePlan, type Plan, type TargetKind } from "../plan";
+import { CAPS, checkAuthToken, planNeedsToken, totalDurationSec, validatePlan, type Plan, type TargetKind } from "../plan";
 import { lockUser } from "./locks";
 import { withTransaction, type Pool, type Queryable } from "./pool";
 
@@ -44,7 +44,12 @@ export async function listRunsForTest(db: Queryable, caller: Caller, testId: str
  * per-user caps, then inserts the run with a snapshot of the plan. All under the user's lock, so
  * a double-click can't create two runs.
  */
-export async function createRun(pool: Pool, caller: Caller, testId: string): Promise<{ run: RunSummaryDto; input: RunInput }> {
+export async function createRun(
+  pool: Pool,
+  caller: Caller,
+  testId: string,
+  opts: { hasAuthToken?: boolean } = {},
+): Promise<{ run: RunSummaryDto; input: RunInput }> {
   if (!isUuid(testId)) throw notFound("Test");
   return withTransaction(pool, async (tx) => {
     await lockUser(tx, caller.sub);
@@ -59,6 +64,7 @@ export async function createRun(pool: Pool, caller: Caller, testId: string): Pro
     // The schema or caps may have changed since the plan was saved.
     const v = validatePlan(test.plan, { targetKind: test.kind });
     if (!v.ok) throw new AppError(400, "The saved plan is no longer valid; edit it and try again", v.errors);
+    if (planNeedsToken(v.plan) && opts.hasAuthToken !== true) throw new AppError(400, checkAuthToken(undefined)!);
 
     const { rows: counts } = await tx.query<{ active: number; today: number }>(
       `select count(*) filter (where status = any($2))::int8 as active,
@@ -179,6 +185,21 @@ export async function completeRun(db: Queryable, runId: string, report: ReportRe
   if (res.rowCount !== 1) throw new Error(`run ${runId} isn't ready to complete`);
 }
 
+/**
+ * Runs completed before mark-complete cleaned report errors stored the whole Lambda error payload
+ * (stack trace, file paths). Show only its errorMessage.
+ */
+export function readableReportError(stored: string | null): string | null {
+  if (!stored || !stored.trimStart().startsWith("{")) return stored;
+  try {
+    const parsed = JSON.parse(stored) as { errorMessage?: unknown };
+    if (typeof parsed.errorMessage === "string") return parsed.errorMessage.slice(0, 300);
+  } catch {
+    // not JSON after all
+  }
+  return "The report step failed";
+}
+
 /** cleanup (state machine Catch) and approve-run (if StartExecution fails). Never un-finishes a run. */
 export async function failRun(db: Queryable, runId: string, error: string): Promise<boolean> {
   const res = await db.query(
@@ -202,7 +223,7 @@ export async function getRun(db: Queryable, caller: Caller, id: string): Promise
   );
   const r = rows[0];
   if (!r) throw notFound("Run");
-  return { ...toSummary(r), plan: r.plan, totals: r.totals, reportMd: r.report_md, reportError: r.report_error };
+  return { ...toSummary(r), plan: r.plan, totals: r.totals, reportMd: r.report_md, reportError: readableReportError(r.report_error) };
 }
 
 export async function getRunResults(db: Queryable, caller: Caller, id: string): Promise<RunResultsDto> {

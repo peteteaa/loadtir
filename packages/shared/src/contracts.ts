@@ -81,6 +81,8 @@ export interface MarkPlanFailedInput {
 export interface RunsCreateRequest {
   caller: Caller;
   testId: string;
+  /** Whether the user typed in a token. The token itself never reaches lt-api; approve-run writes it to S3. */
+  hasAuthToken?: boolean;
 }
 /** `run` is what approve-run returns to the SPA (202); `input` is the run state machine input. */
 export type RunsCreateResponse = DataResult<{ run: RunSummaryDto; input: RunInput }>;
@@ -145,6 +147,8 @@ export const s3Keys = {
   discovery: (testId: string) => `discovery/${testId}.json`,
   script: (runId: string) => `runs/${runId}/script.js`,
   shardSummary: (runId: string, index: number) => `runs/${runId}/shard-${index}.json`,
+  /** { "token": string }, written by approve-run, read and deleted by render-script. */
+  authToken: (runId: string) => `runs/${runId}/auth-token.json`,
 };
 
 /** Step Functions timeout for a run, and the presigned URL lifetime that must outlast it. */

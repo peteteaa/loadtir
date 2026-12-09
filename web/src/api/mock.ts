@@ -6,6 +6,7 @@
 import {
   validateCreateTarget,
   validateGoal,
+  type CreateRunBody,
   type CreateTargetBody,
   type CreateTestBody,
   type RunDetailDto,
@@ -19,9 +20,8 @@ import {
 } from "@lt/shared/api";
 import { ACTIVE_RUN_STATUSES, type RunStatus, type TestStatus } from "@lt/shared/contracts";
 import { BUCKET_BOUNDS_MS, BUCKET_COUNT, stepStats, totalRequests } from "@lt/shared/histogram";
-import { CAPS, stepLabel, totalDurationSec, validatePlan, type Plan, type PlanStep } from "@lt/shared/plan";
+import { CAPS, checkAuthToken, isPerStep, planNeedsToken, stepLabel, totalDurationSec, validatePlan, type Plan, type PlanStep } from "@lt/shared/plan";
 import { ApiRequestError } from "./errors";
-import { starterPlan } from "./plans";
 import type { Api } from "./types";
 
 export const PLANNING_MS = 3000;
@@ -77,15 +77,15 @@ export function draftPlan(kind: "rest" | "mcp", goal: string): Plan {
   const steps: PlanStep[] =
     kind === "rest"
       ? [
-          { id: "list_products", kind: "http", method: "GET", path: "/products", query: { limit: "20" }, weight: 50 },
-          { id: "get_product", kind: "http", method: "GET", path: "/products/42", weight: 30 },
-          { id: "add_to_cart", kind: "http", method: "POST", path: "/cart/items", body: { productId: 42, qty: 1 }, weight: 15, expectStatus: [200, 201] },
-          { id: "sales_report", kind: "http", method: "GET", path: "/reports/sales", weight: 5 },
+          { id: "list_products", kind: "http", method: "GET", path: "/products", query: { limit: "20" }, weight: 1 },
+          { id: "get_product", kind: "http", method: "GET", path: "/products/42", weight: 1 },
+          { id: "add_to_cart", kind: "http", method: "POST", path: "/cart/items", body: { productId: 42, qty: 1 }, weight: 1, expectStatus: [200, 201] },
+          { id: "sales_report", kind: "http", method: "GET", path: "/reports/sales", weight: 1 },
         ]
       : [
-          { id: "search_products", kind: "mcp", tool: "search_products", arguments: { query: "shoes" }, weight: 60 },
-          { id: "get_product", kind: "mcp", tool: "get_product", arguments: { id: 42 }, weight: 30 },
-          { id: "generate_report", kind: "mcp", tool: "generate_report", arguments: { period: "month" }, weight: 10 },
+          { id: "search_products", kind: "mcp", tool: "search_products", arguments: { query: "shoes" }, weight: 1 },
+          { id: "get_product", kind: "mcp", tool: "get_product", arguments: { id: 42 }, weight: 1 },
+          { id: "generate_report", kind: "mcp", tool: "generate_report", arguments: { period: "month" }, weight: 1 },
         ];
   return {
     version: 1,
@@ -95,7 +95,7 @@ export function draftPlan(kind: "rest" | "mcp", goal: string): Plan {
     shards: Math.min(shards, maxVUs),
     steps,
     thresholds: { p95Ms: 500, maxErrorRate: 0.01 },
-    notes: `Drafted from the goal: "${goal.slice(0, 200)}". Traffic is weighted toward read endpoints; the last step is the heaviest and is the one to watch.`,
+    notes: `Drafted from the goal: "${goal.slice(0, 200)}". Traffic is split evenly across the steps; the last step is the heaviest and is the one to watch.`,
   };
 }
 
@@ -141,11 +141,12 @@ function averageRps(plan: Plan): number {
 
 export function simulateResults(runId: string, plan: Plan, status: RunStatus): RunResultsDto {
   const durationSec = totalDurationSec(plan);
-  const requestsTotal = Math.round(averageRps(plan) * durationSec * 0.97);
-  const weightSum = plan.steps.reduce((a, s) => a + s.weight, 0);
+  const perStep = isPerStep(plan);
+  // Steps always split the total evenly; perStep makes the total rate x steps (each step gets the full rate).
+  const requestsTotal = Math.round(averageRps(plan) * durationSec * 0.97 * (perStep ? plan.steps.length : 1));
   const last = plan.steps.length - 1;
   const steps: StepResultDto[] = plan.steps.map((step, i) => {
-    const total = Math.round((requestsTotal * step.weight) / weightSum);
+    const total = Math.round(requestsTotal / plan.steps.length);
     const slow = last > 0 && i === last;
     const buckets = slow
       ? makeBuckets(total, 900, 0.55, 0.003)
@@ -365,11 +366,15 @@ export function createMockApi(opts: MockOptions = {}): Api {
       t.updatedAt = now();
       return testDetail(t);
     },
-    async createRun(testId) {
+    async createRun(testId, body?: CreateRunBody) {
       await delay();
       const t = resolveTest(getTestRec(testId));
       if (hasActiveRun()) return fail(409, "You already have a run in progress. Wait for it to finish before starting another.");
       if (!t.plan) return fail(409, "This test has no plan yet.");
+      if (planNeedsToken(t.plan)) {
+        const e = checkAuthToken(body?.authToken);
+        if (e) return fail(400, e); // the token itself is never kept
+      }
       const r: RunRec = { id: newId("run"), testId, plan: structuredClone(t.plan), createdAt: now() };
       runs.set(r.id, r);
       t.updatedAt = now();

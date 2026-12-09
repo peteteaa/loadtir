@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { s3Keys, type Caller, type MergeResult, type RenderResult } from "@lt/shared/contracts";
 import { BUCKET_COUNT, type ShardSummary } from "@lt/shared/histogram";
@@ -47,22 +47,30 @@ const plan: Plan = {
 
 /** In-memory S3: captures PutObject, serves GetObject, exposes a credentials provider. */
 function fakeS3(expiration?: Date) {
-  const objects = new Map<string, { body: string; contentType?: string }>();
+  const objects = new Map<string, { body: string; contentType?: string; sse?: string }>();
+  const deleted: string[] = [];
+  let failDeletes = false;
   const client = {
     config: { credentials: async () => ({ accessKeyId: "a", secretAccessKey: "b", expiration }) },
-    async send(cmd: PutObjectCommand | GetObjectCommand) {
+    async send(cmd: PutObjectCommand | GetObjectCommand | DeleteObjectCommand) {
       const { Key } = cmd.input;
       if (cmd instanceof PutObjectCommand) {
-        objects.set(Key!, { body: String(cmd.input.Body), contentType: cmd.input.ContentType });
+        objects.set(Key!, { body: String(cmd.input.Body), contentType: cmd.input.ContentType, sse: cmd.input.ServerSideEncryption });
+        return {};
+      }
+      if (cmd instanceof DeleteObjectCommand) {
+        deleted.push(Key!);
+        if (failDeletes) throw Object.assign(new Error("denied"), { name: "AccessDenied" });
+        objects.delete(Key!);
         return {};
       }
       const o = objects.get(Key!);
       if (!o) throw Object.assign(new Error("nope"), { name: "NoSuchKey" });
       const bytes = Buffer.from(o.body);
-      return { ContentLength: bytes.length, Body: { transformToByteArray: async () => new Uint8Array(bytes) } };
+      return { ContentLength: bytes.length, Body: { transformToByteArray: async () => new Uint8Array(bytes), transformToString: async () => o.body } };
     },
   };
-  return { client, objects };
+  return { client, objects, deleted, failDeletes: (v: boolean) => (failDeletes = v) };
 }
 
 const presigned: Array<{ type: string; key: string; expiresIn: number; contentType?: string }> = [];
@@ -78,6 +86,8 @@ function setup(expiration?: Date) {
     s3,
     render: renderH({ ...common, presign: fakePresign, now: () => NOW }),
     merge: mergeH(common),
+    complete: completeH({ pool: () => db.pool, s3: common.s3, bucket: common.bucket }),
+    cleanup: cleanupH({ pool: () => db.pool, s3: common.s3, bucket: common.bucket }),
   };
 }
 
@@ -85,7 +95,7 @@ async function queuedRun(p: Plan = plan) {
   const target = await createTarget(db.pool, alice, { name: "Shop", kind: "rest", baseUrl: "https://shop.example.com/api", specUrl: "https://shop.example.com/o.json" });
   const { test } = await insertTest(db.pool, alice, target.id, "Hold 40 rps");
   await savePlan(db.pool, test.id, p, null);
-  const res = await runsCreateH({ pool: () => db.pool })({ caller: alice, testId: test.id });
+  const res = await runsCreateH({ pool: () => db.pool })({ caller: alice, testId: test.id, hasAuthToken: true });
   if (!res.ok) throw new Error("runs-create failed");
   return { runId: res.input.runId, testId: test.id };
 }
@@ -108,7 +118,7 @@ describe("engine end to end", () => {
   it("runs-create → render → shards write summaries → merge → mark-complete → results", async () => {
     presigned.length = 0;
     const { runId } = await queuedRun();
-    const { s3, render, merge } = setup();
+    const { s3, render, merge, complete } = setup();
 
     const rendered: RenderResult = await render({ runId });
     const timeoutSec = runTimeoutSec(totalDurationSec(plan));
@@ -131,7 +141,7 @@ describe("engine end to end", () => {
     expect(merged.totals.errors).toBe(3 * 3);
     expect((await getRun(db.pool, alice, runId)).status).toBe("reporting");
 
-    const out = await completeH({ pool: () => db.pool })({ runId, render: rendered, merge: merged, report: { reportMd: "# ok" } });
+    const out = await complete({ runId, render: rendered, merge: merged, report: { reportMd: "# ok" } });
     expect(out).toEqual({ runId });
 
     const results = await getRunResults(db.pool, alice, runId);
@@ -145,7 +155,7 @@ describe("engine end to end", () => {
 
   it("merge with a missing shard throws ShardsMissing; cleanup marks the run failed", async () => {
     const { runId } = await queuedRun();
-    const { s3, render, merge } = setup();
+    const { s3, render, merge, cleanup } = setup();
     const rendered = await render({ runId });
     s3.objects.set(s3Keys.shardSummary(runId, 1), { body: JSON.stringify(summary(1)) });
     // shard 0 missing; shard 2 is garbage
@@ -158,7 +168,7 @@ describe("engine end to end", () => {
     expect((await getRun(db.pool, alice, runId)).status).toBe("merging");
 
     const lambdaCause = JSON.stringify({ errorType: err.name, errorMessage: err.message, trace: [] });
-    expect(await cleanupH({ pool: () => db.pool })({ runId, error: { Error: "ShardsMissing", Cause: lambdaCause } })).toEqual({ failed: true });
+    expect(await cleanup({ runId, error: { Error: "ShardsMissing", Cause: lambdaCause } })).toEqual({ failed: true });
     expect(await getRun(db.pool, alice, runId)).toMatchObject({ status: "failed", error: "Shards 1 and 3 didn't report results" });
   });
 
@@ -197,8 +207,75 @@ describe("engine end to end", () => {
     await expect(render({ runId })).resolves.toBeDefined();
   });
 
+  describe("auth token", () => {
+    const tokenPlan: Plan = {
+      ...plan,
+      auth: { instructions: "Paste a bearer token." },
+      steps: [{ id: "me", kind: "http", method: "GET", path: "/me", headers: { Authorization: "Bearer {{token}}" }, query: { k: "{{token}}" }, weight: 1 }],
+    };
+    const TOKEN = 'ab"c\\d$&e';
+
+    it("render reads the token object, puts it in the uploaded script only, then deletes the object", async () => {
+      const { runId } = await queuedRun(tokenPlan);
+      const { s3, render } = setup();
+      s3.objects.set(s3Keys.authToken(runId), { body: JSON.stringify({ token: TOKEN }) });
+      const rendered = await render({ runId });
+      const script = s3.objects.get(s3Keys.script(runId))!;
+      expect(script.sse).toBe("AES256");
+      expect(script.body).toContain(JSON.stringify("Bearer " + TOKEN));
+      expect(JSON.stringify(rendered)).not.toContain("d$&e");
+      expect(JSON.stringify(rendered)).toContain("{{token}}");
+      expect(s3.deleted).toEqual([s3Keys.authToken(runId)]);
+      expect(s3.objects.has(s3Keys.authToken(runId))).toBe(false);
+    });
+
+    it("a missing or malformed token object fails with AuthTokenMissing", async () => {
+      const { runId } = await queuedRun(tokenPlan);
+      const { s3, render } = setup();
+      await expect(render({ runId })).rejects.toMatchObject({
+        name: "AuthTokenMissing",
+        message: "This run needs an auth token. Start it again and enter the token.",
+      });
+      s3.objects.set(s3Keys.authToken(runId), { body: "{}" });
+      await expect(render({ runId })).rejects.toMatchObject({ name: "AuthTokenMissing" });
+      expect(s3.objects.has(s3Keys.script(runId))).toBe(false);
+    });
+
+    it("a failing delete of the token object doesn't fail the render", async () => {
+      const { runId } = await queuedRun(tokenPlan);
+      const { s3, render } = setup();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      s3.failDeletes(true);
+      s3.objects.set(s3Keys.authToken(runId), { body: JSON.stringify({ token: "t" }) });
+      await expect(render({ runId })).resolves.toBeDefined();
+    });
+
+    it("plans without {{token}} never touch the token object", async () => {
+      const { runId } = await queuedRun();
+      const { s3, render } = setup();
+      await render({ runId });
+      expect(s3.deleted).toEqual([]);
+    });
+
+    it("cleanup and mark-complete delete the script and token objects, even when deletes fail", async () => {
+      const { runId } = await queuedRun(tokenPlan);
+      const { s3, cleanup, complete } = setup();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      for (const k of [s3Keys.script(runId), s3Keys.authToken(runId)]) s3.objects.set(k, { body: "x" });
+      await cleanup({ runId, error: { Error: "FAILED", Cause: "" } });
+      expect(s3.deleted).toEqual([s3Keys.script(runId), s3Keys.authToken(runId)]);
+      expect(s3.objects.size).toBe(0);
+
+      s3.deleted.length = 0;
+      s3.failDeletes(true);
+      await db.pool.query("update runs set status = 'reporting', error = null where id = $1", [runId]);
+      await expect(complete({ runId, render: {} as never, merge: {} as never })).resolves.toEqual({ runId });
+      expect(s3.deleted).toEqual([s3Keys.script(runId), s3Keys.authToken(runId)]);
+    });
+  });
+
   it("cleanup skips non-UUID run ids and never un-completes a run", async () => {
-    const cleanup = cleanupH({ pool: () => db.pool });
+    const { cleanup } = setup();
     expect(await cleanup({ runId: "garbage", error: { Error: "FAILED", Cause: "" } })).toEqual({ failed: false });
     const { runId } = await queuedRun();
     await db.pool.query("update runs set status = 'completed' where id = $1", [runId]);

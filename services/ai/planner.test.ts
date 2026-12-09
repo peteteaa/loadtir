@@ -3,8 +3,8 @@ import type { GetObjectCommand } from "@aws-sdk/client-s3";
 import type { PlannerInput } from "@lt/shared/contracts";
 import { LlmNotConfigured, providerFromEnv, type LlmProvider } from "@lt/shared/llm";
 import { CAPS, PLAN_SCHEMA } from "@lt/shared/plan";
-import type { DiscoveryDoc } from "./discovery-doc";
-import { buildPrompt, checkAgainstDiscovery, goalEndpoints, makeHandler } from "./planner";
+import type { DiscoveryDoc, DocEndpoint } from "./discovery-doc";
+import { buildPrompt, checkAgainstDiscovery, goalEndpoints, makeHandler, settleTokenRequest, specLoginEndpoint } from "./planner";
 import type { Plan } from "@lt/shared/plan";
 
 const restDoc: DiscoveryDoc = {
@@ -49,7 +49,6 @@ function setup(doc: DiscoveryDoc, replies: unknown[]) {
       return replies[prompts.length - 1];
     },
     generateText: async () => "",
-    generateGrounded: async () => ({ text: "", sources: [] }),
   };
   const keys: string[] = [];
   const handler = makeHandler(() => ({
@@ -129,6 +128,21 @@ describe("planner", () => {
     await s.handler(input("rest"));
     expect(s.prompts[0]!.system).toContain('always include a realistic JSON "body"');
     expect(s.prompts[0]!.system).toContain("METHOD /path");
+    expect(s.prompts[0]!.system).toContain("scale it down to the most that fits");
+  });
+
+  it("SYSTEM explains rateScope perStep", async () => {
+    const s = setup(restDoc, [goodRest]);
+    await s.handler(input("rest"));
+    expect(s.prompts[0]!.system).toContain("rateScope");
+    expect(s.prompts[0]!.system).toContain("perStep");
+  });
+
+  it("SYSTEM asks for one auth scheme and records that exist", async () => {
+    const s = setup(restDoc, [goodRest]);
+    await s.handler(input("rest"));
+    expect(s.prompts[0]!.system).toContain("same auth scheme");
+    expect(s.prompts[0]!.system).toContain("only measures 404s");
   });
 
   it("SYSTEM has the JSON-only and auth rules", async () => {
@@ -136,8 +150,8 @@ describe("planner", () => {
     await s.handler(input("rest"));
     const sys = s.prompts[0]!.system;
     expect(sys).toContain("LoadTester only sends JSON bodies");
-    expect(sys).toContain('Endpoints with "auth" need credentials');
-    expect(sys).toContain("Never invent a real-looking token.");
+    expect(sys).toContain("Never copy a token, key or password from the goal into the plan");
+    expect(sys).not.toContain("Never invent a real-looking token.");
     expect(sys).toContain('Fill required header parameters in "headers"');
   });
 
@@ -147,16 +161,16 @@ describe("planner", () => {
     expect(buildPrompt(i, { ...restDoc, pathNote: "Added /api/v3." })).toContain("Path note: Added /api/v3.");
   });
 
-  it("prompt includes the discovery note and source; SYSTEM explains ai-search and ai-docs endpoints", async () => {
+  it("prompt includes the discovery note and source; SYSTEM explains ai-docs endpoints", async () => {
     const i = input("rest");
     expect(buildPrompt(i, restDoc)).not.toContain("Discovery note:");
     expect(buildPrompt(i, restDoc)).not.toContain("Discovery source:");
-    const p = buildPrompt(i, { ...restDoc, searchNote: "From web search.", discoverySource: "site-link" });
-    expect(p).toContain("Discovery note: From web search.");
+    const p = buildPrompt(i, { ...restDoc, searchNote: "From the site.", discoverySource: "site-link" });
+    expect(p).toContain("Discovery note: From the site.");
     expect(p).toContain("Discovery source: site-link");
     const s = setup(restDoc, [goodRest]);
     await s.handler(input("rest"));
-    expect(s.prompts[0]!.system).toContain('"ai-search" or "ai-docs"');
+    expect(s.prompts[0]!.system).toContain('"source" "ai-docs"');
     expect(s.prompts[0]!.system).toContain('"verified": null');
   });
 
@@ -179,6 +193,95 @@ describe("planner", () => {
     });
     it("allows a goal-named endpoint", () => {
       expect(checkAgainstDiscovery(p("/login"), doc, [{ method: "POST", path: "/login" }])).toEqual([]);
+    });
+  });
+
+  describe("auth", () => {
+    const withAuth = (tokenRequest: object) =>
+      ({
+        ...plan([{ id: "a", kind: "http", method: "GET", path: "/products", headers: { Authorization: "Bearer {{token}}" }, weight: 1 }]),
+        auth: { instructions: "Paste a token.", tokenRequest },
+      }) as unknown as Plan;
+    const tr = { method: "POST", path: "/auth/login", body: { username: "<USERNAME>" }, tokenField: "token" };
+    it("rejects a tokenRequest that isn't in the discovery data or the goal", () => {
+      expect(checkAgainstDiscovery(withAuth(tr), restDoc)).toEqual(["/auth/tokenRequest: POST /auth/login isn't in the discovery data or the goal"]);
+    });
+    it("accepts one from discovery or the goal", () => {
+      const doc: DiscoveryDoc = { ...restDoc, endpoints: [...restDoc.endpoints!, { method: "POST", path: "/auth/login", summary: null, parameters: [], requestBody: null, auth: null }] };
+      expect(checkAgainstDiscovery(withAuth(tr), doc)).toEqual([]);
+      expect(checkAgainstDiscovery(withAuth(tr), restDoc, [{ method: "POST", path: "/auth/login" }])).toEqual([]);
+    });
+    describe("the token curl follows the spec's login endpoint", () => {
+      const json = (example: unknown) => ({ contentType: "application/json", json: true, example });
+      const ep = (method: "GET" | "POST", path: string, extra: Partial<DocEndpoint> = {}): DocEndpoint => ({
+        method, path, summary: null, parameters: [], requestBody: null, auth: null, ...extra,
+      });
+      // Shaped like QuickPizza's spec.
+      const pizzaDoc: DiscoveryDoc = {
+        ...restDoc,
+        endpoints: [
+          ep("GET", "/api/doughs"),
+          ep("POST", "/api/admin/login", { requestBody: json({ user: "a" }) }),
+          ep("POST", "/api/users/token/login", { requestBody: json({ username: "x", password: "y" }) }),
+          ep("POST", "/api/users/token/logout"),
+          ep("POST", "/api/csrf-token", { requestBody: json({}) }),
+        ],
+      };
+      const needsToken = (auth?: object) =>
+        ({
+          ...plan([{ id: "d", kind: "http", method: "GET", path: "/api/doughs", headers: { Authorization: "Token {{token}}" }, weight: 1 }]),
+          ...(auth ? { auth } : {}),
+        }) as unknown as Plan;
+      const login = { method: "POST", path: "/api/users/token/login", body: { username: "<USERNAME>", password: "<PASSWORD>" }, tokenField: "token" };
+
+      it("finds the user login, not admin, logout or CSRF routes", () => {
+        expect(specLoginEndpoint(pizzaDoc)?.path).toBe("/api/users/token/login");
+        expect(specLoginEndpoint(restDoc)).toBeNull();
+      });
+      it("ignores GET logins, logins without a JSON body, and routes an AI read off web pages", () => {
+        const petstoreLike = { ...restDoc, endpoints: [ep("GET", "/user/login")] };
+        const formLogin = { ...restDoc, endpoints: [ep("POST", "/oauth/token", { requestBody: { contentType: "application/x-www-form-urlencoded", json: false, example: null } })] };
+        const fromDocs = { ...restDoc, endpoints: [ep("POST", "/login", { requestBody: json({ u: "" }), source: "ai-docs", verified: true })] };
+        for (const doc of [petstoreLike, formLogin, fromDocs]) expect(specLoginEndpoint(doc as DiscoveryDoc)).toBeNull();
+      });
+      it("builds the tokenRequest from the spec when the model left it out", () => {
+        expect(settleTokenRequest(needsToken({ instructions: "Use a token." }), pizzaDoc).auth).toEqual({ instructions: "Use a token.", tokenRequest: login });
+      });
+      it("adds auth when the plan needs a token but the model wrote none", () => {
+        const auth = settleTokenRequest(needsToken(), pizzaDoc).auth!;
+        expect(auth.tokenRequest).toEqual(login);
+        expect(auth.instructions).toContain("POST /api/users/token/login");
+      });
+      it("keeps the model's tokenRequest when it names the login endpoint", () => {
+        const mine = { ...login, tokenField: "data.access_token" };
+        expect(settleTokenRequest(needsToken({ instructions: "i", tokenRequest: mine }), pizzaDoc).auth!.tokenRequest).toEqual(mine);
+      });
+      it("replaces a tokenRequest that names another route, keeping its tokenField", () => {
+        const wrong = { method: "POST", path: "/api/csrf-token", tokenField: "csrf" };
+        expect(settleTokenRequest(needsToken({ instructions: "i", tokenRequest: wrong }), pizzaDoc).auth!.tokenRequest).toEqual({ ...login, tokenField: "csrf" });
+      });
+      it("removes the tokenRequest when the spec has no login endpoint, or the plan needs no token", () => {
+        const p = needsToken({ instructions: "Use the api_key.", tokenRequest: { method: "GET", path: "/user/login", tokenField: "token" } });
+        expect(settleTokenRequest(p, restDoc).auth).toEqual({ instructions: "Use the api_key." });
+        const noToken = { ...goodRest, auth: { instructions: "i", tokenRequest: login } } as unknown as Plan;
+        expect(settleTokenRequest(noToken, pizzaDoc).auth).toEqual({ instructions: "i" });
+      });
+      it("accepts a plan whose invented login route isn't in the spec, minus the curl, instead of failing it", async () => {
+        const invented = { ...needsToken({ instructions: "i", tokenRequest: { method: "POST", path: "/auth/login", tokenField: "token" } }) };
+        const withDoughs = { ...restDoc, endpoints: [...restDoc.endpoints!, ep("GET", "/api/doughs")] };
+        const s = setup(withDoughs, [invented]);
+        const out = await s.handler(input("rest"));
+        expect(out.attempts).toBe(1);
+        expect(out.plan.auth).toEqual({ instructions: "i" });
+      });
+    });
+
+    it("tells the model to use {{token}} and never copy secrets", async () => {
+      const s = setup(restDoc, [goodRest]);
+      await s.handler(input("rest"));
+      expect(s.prompts[0]!.system).toContain("Never copy a token, key or password from the goal");
+      expect(s.prompts[0]!.system).toContain('"Authorization": "Bearer {{token}}"');
+      expect(s.prompts[0]!.system).toContain("tokenField");
     });
   });
 

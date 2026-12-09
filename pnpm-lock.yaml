@@ -92,6 +92,9 @@ importers:
 
   web:
     dependencies:
+      '@fontsource/redaction-50':
+        specifier: 5.3.2
+        version: 5.3.2
       '@lt/shared':
         specifier: workspace:*
         version: link:../packages/shared
@@ -430,6 +433,9 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
+
+  '@fontsource/redaction-50@5.3.2':
+    resolution: {integrity: sha512-V1VLLyTsT/h7/7KOlj0omkeew3FWBOCgcfGAIsTbiX1QZBJuBOv5bmKVF+PwZPZMC6P5FFtPscCf5jsLgr/fTw==}
 
   '@google/genai@3.7.0':
     resolution: {integrity: sha512-WiPge/smwzi7Mzg9q1UrUs5R9nNWkpvLf0eBwcBz3FPHomygGFnJ7A9/BxTNgyvr26Jx/kBpURSMa+nB7DBe/g==}
@@ -1988,6 +1994,8 @@ snapshots:
 
   '@esbuild/win32-x64@0.28.2':
     optional: true
+
+  '@fontsource/redaction-50@5.3.2': {}
 
   '@google/genai@3.7.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
     dependencies:

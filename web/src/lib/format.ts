@@ -1,7 +1,9 @@
 import { isOverflow } from "@lt/shared/histogram";
 
+const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+
 export function formatMs(ms: number | null): string {
-  if (ms === null) return "n/a";
+  if (!finite(ms)) return "n/a";
   if (isOverflow(ms)) return "> 10 s";
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
   return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
@@ -9,6 +11,7 @@ export function formatMs(ms: number | null): string {
 
 /** 0 -> "0%"; below 1%: 2 significant digits; 1% and above: 1 decimal ("100%" stays whole). */
 export function formatPercent(rate: number): string {
+  if (!finite(rate)) return "n/a";
   if (rate === 0) return "0%";
   const p = rate * 100;
   if (p < 1) return `${Number(p.toPrecision(2))}%`;
@@ -17,6 +20,7 @@ export function formatPercent(rate: number): string {
 }
 
 export function formatInt(n: number): string {
+  if (!finite(n)) return "n/a";
   return Math.round(n).toLocaleString("en-US");
 }
 
@@ -54,6 +58,7 @@ export function bucketLabel(boundsMs: readonly number[], i: number): string {
 }
 
 export function formatCompact(n: number): string {
+  if (!finite(n)) return "0";
   if (n >= 1_000_000) return `${+(n / 1_000_000).toFixed(1)}M`;
   if (n >= 10_000) return `${Math.round(n / 1000)}k`;
   if (n >= 1000) return `${+(n / 1000).toFixed(1)}k`;

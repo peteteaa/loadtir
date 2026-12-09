@@ -213,16 +213,43 @@ describe("create-test", () => {
 });
 
 describe("approve-run", () => {
-  const env = { API_FN: "api", ENGINE_FN: "eng", RUN_SM_ARN: "arn:run" };
-  function setup(sfnFail?: Error) {
+  const env = { API_FN: "api", ENGINE_FN: "eng", RUN_SM_ARN: "arn:run", DATA_BUCKET: "bkt" };
+  async function tokenTest() {
+    const target = await createTarget(db.pool, alice, { ...targetBody, kind: "rest" as const });
+    const { test } = await insertTest(db.pool, alice, target.id, "goal");
+    const tokenPlan: Plan = {
+      ...plan,
+      auth: { instructions: "Paste a bearer token." },
+      steps: [{ id: "me", kind: "http", method: "GET", path: "/me", headers: { Authorization: "Bearer {{token}}" }, weight: 1 }],
+    };
+    await savePlan(db.pool, test.id, tokenPlan, null);
+    return test.id;
+  }
+  function setup(sfnFail?: Error, s3Fail?: Error) {
     const lambda = fakeLambda({ api: (p) => runsCreateH(deps)(p.request), eng: () => ({}) });
     const sfn = fakeClient(() => {
       if (sfnFail) throw sfnFail;
       return {};
     });
-    return { lambda, sfn, handler: approveRunH({ lambda: () => lambda as never, sfn: () => sfn as never, env: () => env }) };
+    const order: string[] = [];
+    const s3 = fakeClient(() => {
+      order.push("s3");
+      if (s3Fail) throw s3Fail;
+      return {};
+    });
+    const sfnSend = sfn.send.bind(sfn);
+    sfn.send = async (cmd: never) => (order.push("sfn"), sfnSend(cmd));
+    return {
+      lambda,
+      sfn,
+      s3,
+      order,
+      handler: approveRunH({ lambda: () => lambda as never, sfn: () => sfn as never, s3: () => s3 as never, env: () => env }),
+    };
   }
-  const post = (id: string) => apiEvent({ method: "POST", resource: "/tests/{id}/runs", id });
+  const post = (id: string, body?: unknown) => apiEvent({ method: "POST", resource: "/tests/{id}/runs", id, body });
+  const apiInvokes = (lambda: ReturnType<typeof setup>["lambda"]) =>
+    lambda.sent.filter((s) => s.input.FunctionName === "api").map((s) => JSON.parse(Buffer.from(s.input.Payload).toString()));
 
   it("happy path: 202 and execution named by runId", async () => {
     const { testId } = await readyTest();
@@ -232,6 +259,62 @@ describe("approve-run", () => {
     const run = json(res);
     expect(run).toMatchObject({ testId, status: "queued" });
     expect(sfn.sent[0]!.input).toMatchObject({ stateMachineArn: "arn:run", name: run.id, input: JSON.stringify({ runId: run.id }) });
+  });
+  it("no body: runs-create is told hasAuthToken false, and S3 is untouched", async () => {
+    const { testId } = await readyTest();
+    const { handler, lambda, s3 } = setup();
+    expect((await handler(post(testId))).statusCode).toBe(202);
+    expect(apiInvokes(lambda)[0].request.hasAuthToken).toBe(false);
+    expect(s3.sent).toHaveLength(0);
+  });
+  it("a plan that uses {{token}} needs one: 400 and no run, S3 or SFN call", async () => {
+    const testId = await tokenTest();
+    const { handler, sfn, s3 } = setup();
+    const res = await handler(post(testId));
+    expect(res.statusCode).toBe(400);
+    expect(json(res).error).toBe("authToken: required, because this plan uses {{token}}");
+    expect(s3.sent).toHaveLength(0);
+    expect(sfn.sent).toHaveLength(0);
+    expect((await db.pool.query("select count(*)::int as n from runs")).rows[0].n).toBe(0);
+  });
+  it("writes the token to S3 with SSE before StartExecution, and keeps it out of the SFN input", async () => {
+    const testId = await tokenTest();
+    const { handler, sfn, s3, order, lambda } = setup();
+    const res = await handler(post(testId, { authToken: "s3cret-tok" }));
+    expect(res.statusCode).toBe(202);
+    expect(order).toEqual(["s3", "sfn"]);
+    const run = json(res);
+    expect(s3.sent[0]).toMatchObject({
+      name: "PutObjectCommand",
+      input: { Bucket: "bkt", Key: `runs/${run.id}/auth-token.json`, Body: JSON.stringify({ token: "s3cret-tok" }), ContentType: "application/json", ServerSideEncryption: "AES256" },
+    });
+    expect(JSON.stringify(sfn.sent)).not.toContain("s3cret-tok");
+    expect(JSON.stringify(lambda.sent.map((l) => Buffer.from(l.input.Payload).toString()))).not.toContain("s3cret-tok");
+    expect(apiInvokes(lambda)[0].request.hasAuthToken).toBe(true);
+    expect(JSON.stringify(json(res))).not.toContain("s3cret-tok");
+  });
+  it("an invalid token is a 400 and nothing is invoked", async () => {
+    const { testId } = await readyTest();
+    const { handler, lambda, sfn, s3 } = setup();
+    for (const authToken of ["", "   ", "two\nlines", 5, "x".repeat(4097)]) {
+      expect((await handler(post(testId, { authToken }))).statusCode).toBe(400);
+    }
+    expect((await handler(apiEvent({ method: "POST", resource: "/tests/{id}/runs", id: testId, rawBody: "{nope" }))).statusCode).toBe(400);
+    expect(lambda.sent).toHaveLength(0);
+    expect(sfn.sent).toHaveLength(0);
+    expect(s3.sent).toHaveLength(0);
+  });
+  it("S3 write failure: cleanup (Event), no StartExecution, 500, and the token isn't logged", async () => {
+    const testId = await tokenTest();
+    const { handler, lambda, sfn } = setup(undefined, new Error("s3 down"));
+    expect((await handler(post(testId, { authToken: "s3cret-tok" }))).statusCode).toBe(500);
+    expect(sfn.sent).toHaveLength(0);
+    const cl = lambda.sent.find((s) => s.input.FunctionName === "eng")!;
+    expect(JSON.parse(Buffer.from(cl.input.Payload).toString())).toMatchObject({
+      step: "cleanup",
+      input: { error: { Error: "StartExecutionFailed", Cause: "Couldn't start the run. Try again." } },
+    });
+    expect(JSON.stringify((console.error as any).mock.calls)).not.toContain("s3cret-tok");
   });
   it("404 for another user's test; 409/429 for a second active run", async () => {
     const { testId } = await readyTest();

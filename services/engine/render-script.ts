@@ -1,7 +1,8 @@
-import { PutObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, PutObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { runTimeoutSec, s3Keys, type RenderResult, type RunInput } from "@lt/shared/contracts";
 import { getPool, type Pool } from "@lt/shared/db";
+import { checkAuthToken, planNeedsToken } from "@lt/shared/plan";
 import { getRunForRender, setRunStatus } from "@lt/shared/db/runs";
 import { isUuid } from "../lib/app-errors";
 import { renderScript } from "./render";
@@ -35,6 +36,27 @@ function namedError(name: string, message: string): Error {
   return e;
 }
 
+async function readAuthToken(s3: S3Client, Bucket: string, runId: string): Promise<string> {
+  const missing = () => namedError("AuthTokenMissing", "This run needs an auth token. Start it again and enter the token.");
+  let text: string | undefined;
+  try {
+    const obj = await s3.send(new GetObjectCommand({ Bucket, Key: s3Keys.authToken(runId) }));
+    text = await obj.Body?.transformToString();
+  } catch (e) {
+    const name = (e as { name?: string })?.name;
+    if (name === "NoSuchKey" || name === "NotFound") throw missing();
+    throw e;
+  }
+  let token: unknown;
+  try {
+    token = (JSON.parse(text ?? "") as { token?: unknown })?.token;
+  } catch {
+    throw missing();
+  }
+  if (checkAuthToken(token) !== null) throw missing();
+  return token as string;
+}
+
 export function makeHandler(deps: Deps) {
   return async (input: RunInput): Promise<RenderResult> => {
     const { runId } = input;
@@ -46,10 +68,13 @@ export function makeHandler(deps: Deps) {
     }
     await setRunStatus(pool, runId, "running");
 
-    const rendered = renderScript(run.plan, run.target);
+    const s3 = deps.s3();
+    const Bucket = deps.bucket();
+    const authToken = planNeedsToken(run.plan) ? await readAuthToken(s3, Bucket, runId) : undefined;
+    // The rendered script holds the token: it is never logged and only goes to the private bucket.
+    const rendered = renderScript(run.plan, run.target, { authToken });
     const timeoutSec = runTimeoutSec(rendered.durationSec);
 
-    const s3 = deps.s3();
     // Presigned URLs are signed with the role's temporary credentials: they stop working when those expire.
     const creds = await s3.config.credentials();
     if (creds.expiration && creds.expiration.getTime() < deps.now() + timeoutSec * 1000) {
@@ -59,13 +84,13 @@ export function makeHandler(deps: Deps) {
       );
     }
 
-    const Bucket = deps.bucket();
     await s3.send(
       new PutObjectCommand({
         Bucket,
         Key: s3Keys.script(runId),
         Body: rendered.script,
         ContentType: "application/javascript",
+        ServerSideEncryption: "AES256",
       }),
     );
     const scriptUrl = await deps.presign(s3, new GetObjectCommand({ Bucket, Key: s3Keys.script(runId) }), { expiresIn: timeoutSec });
@@ -78,6 +103,13 @@ export function makeHandler(deps: Deps) {
         { expiresIn: timeoutSec },
       );
       shards.push({ index, scriptUrl, summaryUrl });
+    }
+    // Last, so a retry of this step after a failure above can still read the token.
+    if (authToken !== undefined) {
+      // The script now holds the token; drop the original. Best effort: cleanup and mark-complete retry it.
+      await s3.send(new DeleteObjectCommand({ Bucket, Key: s3Keys.authToken(runId) })).catch((e) => {
+        console.error("couldn't delete the auth token object", (e as Error)?.name);
+      });
     }
     return { durationSec: rendered.durationSec, timeoutSec, plan: run.plan, goal: run.goal, shards };
   };

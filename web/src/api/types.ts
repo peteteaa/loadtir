@@ -1,4 +1,5 @@
 import type {
+  CreateRunBody,
   CreateTargetBody,
   CreateTestBody,
   ListTargetsResponse,
@@ -22,7 +23,7 @@ export interface Api {
   createTest(body: CreateTestBody): Promise<TestSummaryDto>;
   getTest(id: string): Promise<TestDetailDto>;
   updatePlan(testId: string, plan: unknown): Promise<TestDetailDto>;
-  createRun(testId: string): Promise<RunSummaryDto>;
+  createRun(testId: string, body?: CreateRunBody): Promise<RunSummaryDto>;
   getRun(id: string): Promise<RunDetailDto>;
   getRunResults(id: string): Promise<RunResultsDto>;
 }

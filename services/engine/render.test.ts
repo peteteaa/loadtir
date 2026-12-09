@@ -58,6 +58,50 @@ describe("renderScript", () => {
     expect(script).toContain("errorReasons");
   });
 
+  describe("rateScope perStep", () => {
+    const perStepPlan = () =>
+      restPlan({
+        shards: 2,
+        load: { startRps: 10, stages: [{ durationSec: 30, targetRps: 50 }], maxVUs: 11, rateScope: "perStep" },
+        steps: [
+          { id: "a", kind: "http", method: "GET", path: "/a", weight: 90 },
+          { id: "b", kind: "http", method: "GET", path: "/b", weight: 1 },
+          { id: "c", kind: "http", method: "GET", path: "/c", weight: 1 },
+        ],
+      });
+    it("emits one scenario per step at the full shard rate, with VU shares, exec and an exported function", () => {
+      const { script } = renderScript(perStepPlan(), shop);
+      const loads = JSON.parse(script.match(/^const LOADS = (.*);$/m)![1]!);
+      // Each shard carries half of the configured per-step rate (not divided by 3 steps).
+      expect(loads[0].startRatePerMin).toBe((10 * 60) / 2);
+      expect(loads[0].stages[0].targetPerMin).toBe((50 * 60) / 2);
+      for (const l of loads) {
+        expect(l.stepVUs.reduce((a: number, s: { maxVUs: number }) => a + s.maxVUs, 0)).toBe(l.maxVUs);
+      }
+      expect(loads[0].maxVUs + loads[1].maxVUs).toBe(11);
+      for (const id of ["a", "b", "c"]) expect(script).toContain(`"step_${id}": {`);
+      expect(script.match(/exec: "perStep"/g)).toHaveLength(3);
+      expect(script).toContain('import exec from "k6/execution"');
+      expect(script).toContain("export function perStep()");
+      expect(script).toContain("exec.scenario.name");
+      expect(script).not.toContain("export default");
+      expect(script).not.toContain("run(pick())");
+    });
+    it("total mode (absent or explicit) is unchanged: one load scenario and a round-robin default export", () => {
+      for (const p of [restPlan(), restPlan({ load: { ...restPlan().load, rateScope: "total" } })]) {
+        const { script } = renderScript(p, shop);
+        expect(script).toContain("    load: {");
+        expect(script).toContain("export default function");
+        expect(script).toContain("run(pick())");
+        expect(script).toContain('import exec from "k6/execution"');
+        expect(script).toContain("exec.scenario.iterationInTest % STEPS.length");
+        expect(script).not.toContain("Math.random");
+        expect(script).not.toContain("TOTAL_W");
+        expect(script).not.toContain("perStep");
+      }
+    });
+  });
+
   it("refuses invalid plans, kind mismatches and private base URLs", () => {
     expect(() => renderScript(restPlan({ shards: 9 }), shop)).toThrow(/invalid plan/);
     expect(() => renderScript(restPlan(), { kind: "mcp", baseUrl: "https://m.example.com/mcp" })).toThrow(/invalid plan/);
@@ -75,6 +119,32 @@ describe("renderScript", () => {
   it("escapes U+2028/U+2029 so the script parses in k6's JS engine", () => {
     const { script } = renderScript(restPlan({ title: "a\u2028b\u2029c" }), shop);
     expect(script).not.toMatch(/[\u2028\u2029]/);
+  });
+
+  describe("auth token", () => {
+    const tokenPlan = () =>
+      restPlan({
+        steps: [
+          { id: "me", kind: "http", method: "GET", path: "/me", headers: { Authorization: "Bearer {{token}}", "X-Plain": "x" }, query: { api_key: "{{token}}" }, weight: 1 },
+        ],
+      });
+    it("substitutes into header and query values, escaped as JS string content", () => {
+      const token = 'a"b\\c\nd</script>$&';
+      const { script } = renderScript(tokenPlan(), shop, { authToken: token });
+      expect(script).toContain(JSON.stringify("Bearer " + token));
+      expect(script).toContain("api_key=" + encodeURIComponent(token).replaceAll("%20", "+"));
+      expect(script).not.toContain("{{token}}");
+      // The STEPS literal still parses as data and round-trips the exact value.
+      const steps = JSON.parse(/const STEPS = (.*);\n/.exec(script)![1]!);
+      expect(steps[0].headers).toEqual({ Authorization: "Bearer " + token, "X-Plain": "x" });
+    });
+    it("throws when the plan needs a token and none is given", () => {
+      expect(() => renderScript(tokenPlan(), shop)).toThrow(/auth token/);
+      expect(() => renderScript(tokenPlan(), shop, { authToken: "" })).toThrow(/auth token/);
+    });
+    it("leaves plans without the placeholder alone", () => {
+      expect(renderScript(restPlan(), shop, { authToken: "secret-token" }).script).not.toContain("secret-token");
+    });
   });
 
   it("sets JSON content type for bodies unless the step set one", () => {
@@ -126,5 +196,28 @@ describe.skipIf(!hasK6)("k6 inspect", () => {
     expect(start).toBe(plan.load.startRps * 60);
     expect(target).toBe(plan.load.stages[0]!.targetRps * 60);
     expect(() => execFileSync("k6", ["inspect", "-e", `LT_SHARD=${plan.shards}`, file], { stdio: "pipe" })).toThrow();
+  });
+
+  it("perStep: one scenario per step, each at the full shard rate, VUs summing to the shard's", () => {
+    const plan = restPlan({
+      shards: 2,
+      load: { startRps: 10, stages: [{ durationSec: 30, targetRps: 50 }], maxVUs: 11, rateScope: "perStep" },
+      steps: ["a", "b", "c"].map((id) => ({ id, kind: "http" as const, method: "GET" as const, path: `/${id}`, weight: 1 })),
+    });
+    const dir = mkdtempSync(join(tmpdir(), "lt-render-"));
+    const file = join(dir, "script.js");
+    writeFileSync(file, renderScript(plan, shop).script);
+    let totalVUs = 0;
+    for (let i = 0; i < 2; i++) {
+      const opts = JSON.parse(execFileSync("k6", ["inspect", "-e", `LT_SHARD=${i}`, file], { encoding: "utf8" }));
+      expect(Object.keys(opts.scenarios).sort()).toEqual(["step_a", "step_b", "step_c"]);
+      for (const sc of Object.values(opts.scenarios) as Array<{ exec: string; startRate: number; maxVUs: number; stages: { target: number }[] }>) {
+        expect(sc.exec).toBe("perStep");
+        expect(sc.startRate).toBe((10 * 60) / 2);
+        expect(sc.stages[0]!.target).toBe((50 * 60) / 2);
+        totalVUs += sc.maxVUs;
+      }
+    }
+    expect(totalVUs).toBe(11);
   });
 });

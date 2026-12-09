@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import type { TestDetailDto } from "@lt/shared/api";
-import { CAPS, peakRps, stepLabel, totalDurationSec, validatePlan, type Plan } from "@lt/shared/plan";
+import { CAPS, checkAuthToken, isPerStep, peakRps, totalPeakRps, planNeedsToken, stepLabel, totalDurationSec, validatePlan, withPeakRps, withRateScope, type Plan } from "@lt/shared/plan";
 import { api, ApiRequestError, toErrorInfo } from "../api";
 import { starterPlan } from "../api/plans";
+import { tokenCurl } from "../lib/authScript";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { RpsChart } from "../components/charts";
 import { ConfirmDialog, ErrorBox, ErrorList, RunBadge, Spinner, TestBadge } from "../components/ui";
-import { trafficShares } from "../lib/chart";
 import { formatDateTime, formatDuration } from "../lib/format";
 import { startPolling } from "../lib/poll";
 import { useAsync } from "../lib/useAsync";
@@ -50,6 +51,7 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
   const [saveError, setSaveError] = useState<{ message: string; details: string[] } | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [authToken, setAuthToken] = useState("");
   const [runError, setRunError] = useState<{ message: string; details: string[] } | null>(null);
   const [confirmDel, setConfirmDel] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -101,15 +103,23 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
     }
   }
 
+  // Cancelling keeps the token typed on the card; it's cleared once a run starts or the page closes.
+  function closeConfirm() {
+    setConfirm(false);
+  }
+
   async function approve() {
+    const needsToken = !!test.plan && planNeedsToken(test.plan);
+    if (needsToken && checkAuthToken(authToken) !== null) return;
     setApproving(true);
     setRunError(null);
     try {
-      const run = await api.createRun(test.id);
+      const run = needsToken ? await api.createRun(test.id, { authToken }) : await api.createRun(test.id);
+      setAuthToken("");
       navigate(`/runs/${run.id}`);
     } catch (e) {
       setRunError(toErrorInfo(e));
-      setConfirm(false);
+      closeConfirm();
       setApproving(false);
       if (e instanceof ApiRequestError && e.status === 404) reload();
     }
@@ -137,7 +147,7 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
 
       {test.status === "plan_failed" && !editing && (
         <div className="card stack">
-          <div className="alert error" role="alert"><strong>Planning failed.</strong> {test.planError}</div>
+          <div className="alert error" role="alert"><strong>Planning failed.</strong> {test.planError || "No reason was recorded. Try a more specific goal, or write the plan by hand."}</div>
           <div><button className="primary" onClick={() => startEdit(starterPlan(test.target.kind))}>Write the plan by hand</button></div>
         </div>
       )}
@@ -146,7 +156,20 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
 
       {plan && !editing && (
         <>
-          <PlanSummary plan={plan} source={test.planSource} />
+          <ErrorBoundary what="the plan">
+            <PlanSummary plan={plan} source={test.planSource} />
+          </ErrorBoundary>
+          <ErrorBoundary what="the plan settings">{() => (<>
+          <RateCard key={test.id} testId={test.id} plan={plan} onSaved={reload} />
+          {(plan.auth || planNeedsToken(plan)) && (
+            <div className="card stack">
+              <h2 style={{ margin: 0 }}>Authentication</h2>
+              <AuthHelp plan={plan} baseUrl={test.target.baseUrl} />
+              {planNeedsToken(plan) && <TokenField id="auth-token-card" value={authToken} onChange={setAuthToken} />}
+            </div>
+          )}
+          </>)}</ErrorBoundary>
+          {/* Outside the boundaries: a plan that won't display can still be opened and fixed. */}
           <div className="row" style={{ marginBottom: "1rem" }}>
             <button className="primary" onClick={() => setConfirm(true)}>Approve and run</button>
             <button onClick={() => startEdit(plan)}>Edit plan</button>
@@ -163,7 +186,7 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
             <textarea id="plan-json" className="code" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} aria-invalid={parsed?.ok === false} />
           </div>
           {parsed?.ok === false && <ErrorList title={`${parsed.errors.length} problem${parsed.errors.length === 1 ? "" : "s"} in the plan`} errors={parsed.errors} />}
-          {parsed?.ok && <div className="alert info">Plan is valid: peak {peakRps(parsed.plan)} rps for {formatDuration(totalDurationSec(parsed.plan))}.</div>}
+          {parsed?.ok && <div className="alert info">Plan is valid: peak {peakLabel(parsed.plan)} for {formatDuration(totalDurationSec(parsed.plan))}.</div>}
           <ErrorBox error={saveError} title="The server rejected the plan" />
           <div className="row">
             <button className="primary" disabled={!parsed?.ok || saving} onClick={save}>{saving ? "Saving…" : "Save plan"}</button>
@@ -201,16 +224,143 @@ function TestView({ test, reload }: { test: TestDetailDto; reload: () => void })
       )}
 
       {confirm && plan && (
-        <ConfirmDialog title="Approve and run?" confirmLabel="Start run" busy={approving} onConfirm={approve} onCancel={() => setConfirm(false)}>
+        <ConfirmDialog
+          title="Approve and run?"
+          confirmLabel="Start run"
+          busy={approving}
+          confirmDisabled={planNeedsToken(plan) && checkAuthToken(authToken) !== null}
+          onConfirm={approve}
+          onCancel={closeConfirm}
+        >
+          {planNeedsToken(plan) && (
+            <>
+              <TokenField id="auth-token" value={authToken} onChange={setAuthToken} />
+              {authToken === "" && <p className="small muted" style={{ margin: 0 }}>See <strong>Authentication</strong> on the page for how to get one.</p>}
+            </>
+          )}
           <p>This sends real traffic to <strong>{hostOf(test.target.baseUrl)}</strong>.</p>
           <ul>
-            <li>Peak load: <strong>{peakRps(plan)} rps</strong></li>
+            <li>Peak load: <strong>{peakLabel(plan)}</strong></li>
             <li>Total duration: <strong>{formatDuration(totalDurationSec(plan))}</strong></li>
           </ul>
           <p className="small muted">Only run load tests against APIs you own or have permission to test.</p>
         </ConfirmDialog>
       )}
     </>
+  );
+}
+
+/**
+ * The rate and what it applies to. Split evenly: the rate is the total, each of n endpoints gets
+ * rate / n. Each endpoint: every endpoint gets the rate on its own. Changing the number scales the
+ * whole ramp so its peak is the new rate; switching mode keeps the number.
+ */
+function RateCard({ testId, plan, onSaved }: { testId: string; plan: Plan; onSaved: () => void }) {
+  const rate = peakRps(plan);
+  const n = plan.steps.length;
+  const perStep = isPerStep(plan);
+  const [text, setText] = useState(String(rate));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<{ message: string; details: string[] } | null>(null);
+  useEffect(() => setText(String(rate)), [rate]);
+
+  const typed = Number(text);
+  const typedOk = /^\d+$/.test(text.trim()) && typed >= 1;
+  const maxRate = perStep ? Math.floor(CAPS.maxRps / n) : CAPS.maxRps;
+  const dirty = typedOk ? typed !== rate : text.trim() !== String(rate);
+  const inputError = !dirty
+    ? null
+    : !typedOk
+      ? "Enter a whole number of requests per second, 1 or more."
+      : typed > maxRate
+        ? perStep
+          ? `${typed} rps on each of ${n} endpoints is ${typed * n} rps, over the ${CAPS.maxRps} rps limit. Use ${maxRate} or less, or split it evenly.`
+          : `Over the ${CAPS.maxRps} rps limit.`
+        : null;
+  const eachTotal = rate * n;
+  const eachOverCap = !perStep && eachTotal > CAPS.maxRps;
+
+  async function save(next: Plan) {
+    const v = validatePlan(next);
+    if (!v.ok) {
+      setError({ message: "That change would make the plan invalid.", details: v.errors });
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updatePlan(testId, next);
+      onSaved();
+    } catch (e) {
+      setError(toErrorInfo(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+  const applyRate = () => {
+    if (dirty && typedOk && !inputError) void save(withPeakRps(plan, typed));
+  };
+
+  const fmt = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
+  return (
+    <div className="card stack">
+      <div className="rate-row">
+        <div>
+          <label htmlFor="peak-rps">Rate</label>
+          <div className="row" style={{ gap: ".5rem", alignItems: "center", flexWrap: "nowrap" }}>
+            <input
+              id="peak-rps"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={maxRate}
+              step={1}
+              value={text}
+              disabled={saving}
+              aria-invalid={inputError ? true : undefined}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && applyRate()}
+              style={{ width: "7rem" }}
+            />
+            <span>rps</span>
+          </div>
+        </div>
+        {n >= 2 && (
+          <div style={{ flex: 1, minWidth: "16rem" }}>
+            <label htmlFor="rate-scope">Applies to</label>
+            <select
+              id="rate-scope"
+              value={perStep ? "perStep" : "total"}
+              disabled={saving || dirty}
+              onChange={(e) => void save(withRateScope(plan, e.target.value as "total" | "perStep"))}
+            >
+              <option value="total">Split evenly: {fmt(rate / n)} rps on each of {n} endpoints, {rate} rps total</option>
+              <option value="perStep" disabled={eachOverCap}>
+                Each endpoint gets {rate} rps: {eachTotal} rps total{eachOverCap ? `, over the ${CAPS.maxRps} rps limit` : ""}
+              </option>
+            </select>
+          </div>
+        )}
+        {dirty && (
+          <div className="row" style={{ gap: ".5rem" }}>
+            <button className="primary" disabled={saving || !!inputError} onClick={applyRate}>{saving ? "Saving…" : "Set rate"}</button>
+            <button disabled={saving} onClick={() => setText(String(rate))}>Cancel</button>
+          </div>
+        )}
+      </div>
+      <div className="hint">
+        {inputError ??
+          (n < 2
+            ? `The endpoint gets ${rate} rps at the peak.`
+            : perStep
+              ? `Every endpoint gets ${rate} rps on its own: ${eachTotal} rps total at the peak.`
+              : eachOverCap
+                ? `${rate} rps is shared evenly by the ${n} endpoints. To give each endpoint its own rate, set it to ${Math.floor(CAPS.maxRps / n)} rps or less first.`
+                : `${rate} rps is shared evenly by the ${n} endpoints.`)}
+        {plan.load.stages.length > 1 || plan.load.startRps !== rate ? " The ramp keeps its shape; this is its peak." : ""}
+      </div>
+      <ErrorBox error={error} title="The rate wasn't changed" />
+    </div>
   );
 }
 
@@ -266,10 +416,100 @@ function AddStep({ kind, text, setText }: { kind: "rest" | "mcp"; text: string; 
       {rest && (
         <div className="hint">
           {write
-            ? 'Fill in "body" with the JSON the endpoint expects, and "headers" if it needs auth (for example {"Authorization": "token …"}; use test tokens only — plans are stored as plain text). Add "expectStatus": [201] if success isn\'t 200–399.'
+            ? 'Fill in "body" with the JSON the endpoint expects, and "headers" if it needs auth (for example {"Authorization": "Bearer {{token}}"}; you\'ll be asked for the token when you run). Add "expectStatus": [201] if success isn\'t 200–399.'
             : 'Put query parameters in "query", for example {"page": "1"}.'}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * How to get a token. The command starts as the one tokenCurl builds (never AI-written shell) and can
+ * be edited in place, e.g. to fill in <USERNAME>. Edits live only in this component's state.
+ */
+function AuthHelp({ plan, baseUrl }: { plan: Plan; baseUrl: string }) {
+  const req = plan.auth?.tokenRequest;
+  const generated = req ? tokenCurl(baseUrl, req) : null;
+  const [edited, setEdited] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  // A new plan brings a new command: drop edits made to the old one.
+  useEffect(() => setEdited(null), [generated]);
+  const cmd = edited ?? generated;
+  return (
+    <div className="stack">
+      {plan.auth ? (
+        <p style={{ margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{plan.auth.instructions}</p>
+      ) : (
+        <p style={{ margin: 0 }}>Steps use {"{{token}}"}: enter a token below or when you start a run.</p>
+      )}
+      {req && cmd !== null && (
+        <>
+          <p className="small" style={{ margin: 0 }}>
+            Run this in your own terminal to get a token. Replace the &lt;PLACEHOLDERS&gt; with your own details here or after
+            pasting; as generated it only contacts {hostOf(baseUrl)}.
+          </p>
+          <label htmlFor="token-curl" className="small muted">Command (editable)</label>
+          <textarea
+            id="token-curl"
+            className="code"
+            value={cmd}
+            onChange={(e) => {
+              setEdited(e.target.value);
+              setCopied(false);
+            }}
+            rows={Math.min(10, cmd.split("\n").length + 1)}
+            spellCheck={false}
+            autoComplete="off"
+            style={{ minHeight: 0, resize: "vertical" }}
+          />
+          <div className="row">
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(cmd).then(() => setCopied(true), () => undefined);
+              }}
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+            {edited !== null && edited !== generated && (
+              <button type="button" onClick={() => { setEdited(null); setCopied(false); }}>Reset</button>
+            )}
+          </div>
+          <p className="small" style={{ margin: 0 }}>The token is the <code>{req.tokenField}</code> field of the JSON it prints.</p>
+          <p className="small muted" style={{ margin: 0 }}>
+            Written by AI from the API spec — check it before running. What you type here stays on this page: it isn't saved or sent anywhere.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The run's auth token. Page state only: never stored, sent once when a run starts. */
+function TokenField({ value, onChange, id }: { value: string; onChange: (v: string) => void; id: string }) {
+  const [show, setShow] = useState(false);
+  const problem = value !== "" ? checkAuthToken(value) : null;
+  return (
+    <div>
+      <label htmlFor={id}>Auth token</label>
+      <div className="row" style={{ flexWrap: "nowrap" }}>
+        <input
+          id={id}
+          type={show ? "text" : "password"}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="Paste your token"
+          value={value}
+          onChange={(e) => onChange(e.target.value.trim())}
+          aria-invalid={problem !== null}
+          aria-describedby={problem ? `${id}-error` : undefined}
+          style={{ flex: 1 }}
+        />
+        <button type="button" onClick={() => setShow((s) => !s)} aria-pressed={show}>{show ? "Hide" : "Show"}</button>
+      </div>
+      {problem && <div id={`${id}-error`} className="alert error" role="alert">{problem}</div>}
+      <div className="hint">Kept on this page only and sent once when you start a run. It is never saved.</div>
     </div>
   );
 }
@@ -282,8 +522,21 @@ function hostOf(url: string): string {
   }
 }
 
+/** "100 rps", or "400 rps (100 rps × 4 endpoints)" in perStep mode. */
+function peakLabel(plan: Plan): string {
+  return isPerStep(plan) ? `${totalPeakRps(plan)} rps (${peakRps(plan)} rps × ${plan.steps.length} endpoints)` : `${peakRps(plan)} rps`;
+}
+
 function PlanSummary({ plan, source }: { plan: Plan; source: "ai" | "user" | null }) {
-  const shares = trafficShares(plan.steps.map((s) => s.weight));
+  // Each endpoint's rate at the peak: the full rate in perStep mode, an even share otherwise.
+  const each = isPerStep(plan) ? peakRps(plan) : peakRps(plan) / plan.steps.length;
+  const eachLabel = `${Number.isInteger(each) ? each : each.toFixed(1)} rps`;
+  const perStep = isPerStep(plan);
+  const n = plan.steps.length;
+  // The chart shows the total request rate, so scale every point by the step count in perStep mode.
+  const chartPlan: Plan = perStep
+    ? { ...plan, load: { ...plan.load, startRps: plan.load.startRps * n, stages: plan.load.stages.map((s) => ({ ...s, targetRps: s.targetRps * n })) } }
+    : plan;
   return (
     <div className="card stack">
       <div className="row between">
@@ -291,26 +544,26 @@ function PlanSummary({ plan, source }: { plan: Plan; source: "ai" | "user" | nul
         <span className={`badge ${source === "ai" ? "info" : "neutral"}`}>{source === "ai" ? "AI" : "Edited"}</span>
       </div>
       <div className="tiles" style={{ marginBottom: 0 }}>
-        <Stat label="Peak rps" value={String(peakRps(plan))} />
+        <Stat label={perStep ? `Peak rps (${peakRps(plan)} × ${n} endpoints)` : "Peak rps"} value={String(totalPeakRps(plan))} />
         <Stat label="Total duration" value={formatDuration(totalDurationSec(plan))} />
         <Stat label={`Max VUs (cap ${CAPS.maxVUs})`} value={String(plan.load.maxVUs)} />
         <Stat label="Shards" value={String(plan.shards)} />
       </div>
       <div>
         <h3>Target request rate</h3>
-        <RpsChart plan={plan} />
+        <RpsChart plan={chartPlan} />
       </div>
       <div>
         <h3>Steps</h3>
         <div className="table-wrap">
           <table className="mid">
-            <thead><tr><th>Request</th><th>Name</th><th className="num">Share of traffic</th></tr></thead>
+            <thead><tr><th>Request</th><th>Name</th><th className="num">Rate at peak</th></tr></thead>
             <tbody>
-              {plan.steps.map((s, i) => (
+              {plan.steps.map((s) => (
                 <tr key={s.id}>
                   <td className="mono nowrap">{stepLabel(s)}</td>
                   <td className="muted">{s.id}</td>
-                  <td className="num">{shares[i]!.toFixed(shares[i]! % 1 === 0 ? 0 : 1)}%</td>
+                  <td className="num">{eachLabel}</td>
                 </tr>
               ))}
             </tbody>

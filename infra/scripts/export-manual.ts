@@ -224,7 +224,6 @@ for (const l of lambdas) {
 }
 
 // ---------------------------------------------------------------- 2. lambdas.md
-const OPTIONAL = new Set(["GEMINI_API_KEY", "GEMINI_MODEL"]);
 const lines: string[] = [
   "# Lambda functions",
   "",
@@ -253,7 +252,8 @@ for (const l of lambdas.sort((a, b) => a.name.localeCompare(b.name))) {
   const rows = Object.entries(env).map(([k, v]) => `\`${k}=${v}\``);
   if (l.name === "lt-ai") {
     rows.push("`GEMINI_API_KEY=<<GEMINI_API_KEY>>` (optional: without it the Gemini step fails; planning fails cleanly, the run report is skipped)");
-    rows.push("`GEMINI_MODEL=<model name>` (optional)");
+    rows.push("`GEMINI_MODEL=<model>[,<model>...]` (optional: tried in order, moving on when one is out of quota or overloaded; unset uses gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.8-flash)");
+    rows.push("`GEMINI_PLANNER_MODEL=<model>[,<model>...]` (optional: the same, for writing plans only; unset uses GEMINI_MODEL, else gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite)");
   }
   if (l.name === "lt-create-test") {
     rows.push("(`TURNSTILE_SECRET`: CDK default is Cloudflare's always-pass test secret `1x0000000000000000000000000000000AA`; use your real one)");

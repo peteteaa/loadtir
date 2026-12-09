@@ -2,11 +2,10 @@ import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { s3Keys, type DiscoveryResult, type PlanningInput } from "@lt/shared/contracts";
 import { safeFetch, type SafeFetchOptions, type SafeFetchResponse } from "../lib/safe-fetch";
 import type { DiscoveryDoc } from "./discovery-doc";
-import { LlmNotConfigured, providerFromEnv, type LlmProvider } from "@lt/shared/llm";
-import { searchDiscover } from "./search-discovery";
+import { providerFromEnv, type LlmProvider } from "@lt/shared/llm";
 import { siteDiscover } from "./site-discovery";
 import { apisGuruDiscover } from "./apisguru";
-import { DISCOVERY_BUDGET_MS, MIN_LLM_MS } from "./ai-endpoints";
+import { DISCOVERY_BUDGET_MS } from "./ai-endpoints";
 import { discoveryFailed } from "./errors";
 import { discoverMcp } from "./mcp";
 import { normalizeOpenApi, parseSpecText } from "./openapi";
@@ -20,7 +19,7 @@ export interface DiscoveryDeps {
   bucket: string;
   fetch: (url: string, opts?: SafeFetchOptions) => Promise<SafeFetchResponse>;
   now: () => Date;
-  /** Gemini provider for the web-search fallback when a REST target has no spec; may throw LlmNotConfigured. */
+  /** Gemini provider for AI docs reading when a REST target has no spec; may throw LlmNotConfigured. */
   provider?: () => LlmProvider;
 }
 
@@ -90,31 +89,12 @@ export async function buildRestDoc(specUrl: string | null, baseUrl: string, deps
   return specUrl ? fetchSpecUrl(specUrl, baseUrl, deps) : probeSpec(baseUrl, deps);
 }
 
-/** Web-search fallback for a no-spec REST target. Never throws; returns `doc` unchanged when it finds nothing. */
-export async function searchFallback(
-  baseUrl: string,
-  doc: DiscoveryDoc,
-  d: Pick<DiscoveryDeps, "fetch" | "now" | "provider">,
-  deadline?: number,
-): Promise<DiscoveryDoc> {
-  try {
-    const provider = d.provider!();
-    const r = await searchDiscover(baseUrl, { provider, fetch: d.fetch, now: d.now, deadline });
-    console.log(`discovery search: ${r.note}`);
-    return r.doc ?? doc;
-  } catch (e) {
-    if (e instanceof LlmNotConfigured) console.log("discovery search: skipped (no AI key configured)");
-    else console.error("discovery search failed", e);
-    return doc;
-  }
-}
-
 const hasEndpoints = (doc: DiscoveryDoc | null | undefined): doc is DiscoveryDoc => !!doc && (doc.endpoints ?? []).length > 0;
 
 /**
- * Free sources first (the target's own site, APIs.guru), then the quota-gated grounded search. Stops at the first
- * doc with endpoints. Returns `doc` (the empty no-spec doc) with searchNote = every step's note when all fail.
- * Switch steps off with DISCOVERY_SITE / DISCOVERY_APIS_GURU / DISCOVERY_SEARCH = "off".
+ * The target's own site, then APIs.guru; stops at the first doc with endpoints. Returns `doc` (the empty no-spec
+ * doc) with searchNote = every step's note when all fail.
+ * Switch steps off with DISCOVERY_SITE / DISCOVERY_APIS_GURU = "off".
  */
 export async function fallbackDiscovery(baseUrl: string, doc: DiscoveryDoc, d: Pick<DiscoveryDeps, "fetch" | "now" | "provider">, deadline: number): Promise<DiscoveryDoc> {
   const notes: string[] = [];
@@ -140,17 +120,6 @@ export async function fallbackDiscovery(baseUrl: string, doc: DiscoveryDoc, d: P
       if (hasEndpoints(r.doc)) return r.doc;
     } catch (e) {
       console.error("discovery apis-guru failed", e);
-    }
-  }
-  if (d.provider && process.env.DISCOVERY_SEARCH !== "off" && deadline - Date.now() >= MIN_LLM_MS) {
-    try {
-      const provider = d.provider();
-      const r = await searchDiscover(baseUrl, { provider, fetch: d.fetch, now: d.now, deadline });
-      log("search", r.note);
-      if (hasEndpoints(r.doc)) return r.doc;
-    } catch (e) {
-      if (e instanceof LlmNotConfigured) log("search", "skipped (no AI key configured)");
-      else console.error("discovery search failed", e);
     }
   }
   return notes.length ? { ...doc, searchNote: notes.join(" ") } : doc;
