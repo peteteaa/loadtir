@@ -51,7 +51,7 @@ Run state machine (timeout = plan duration + 10 min, Catch → cleanup)
 
 **Histograms:** fixed bucket bounds (ms) `5,10,25,50,75,100,150,200,300,400,500,750,1000,1500,2000,3000,5000,10000,+Inf`. There is one k6 `Counter` per (endpoint, bucket), plus request and error counters. Merging is an exact sum across shards. Percentiles are interpolated within the bucket.
 
-**Caps** (schema and render-script both enforce them): ≤200 VUs, ≤500 rps, ≤10 min, ≤4 shards, and only a target the caller owns. The renderer builds every URL from the target's base URL, so a plan can never hit another host.
+**Caps** (schema and render-script both enforce them): ≤600 VUs, ≤1200 rps, ≤10 min, ≤4 shards, and only a target the caller owns. The renderer builds every URL from the target's base URL, so a plan can never hit another host.
 
 ## Repo layout
 

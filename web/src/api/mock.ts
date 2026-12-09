@@ -20,7 +20,7 @@ import {
 } from "@lt/shared/api";
 import { ACTIVE_RUN_STATUSES, type RunStatus, type TestStatus } from "@lt/shared/contracts";
 import { BUCKET_BOUNDS_MS, BUCKET_COUNT, stepStats, totalRequests } from "@lt/shared/histogram";
-import { CAPS, checkAuthToken, isPerStep, planNeedsToken, stepLabel, totalDurationSec, validatePlan, type Plan, type PlanStep } from "@lt/shared/plan";
+import { CAPS, checkAuthToken, isPerStep, planNeedsToken, shardsFor, stepLabel, totalDurationSec, validatePlan, type Plan, type PlanStep } from "@lt/shared/plan";
 import { ApiRequestError } from "./errors";
 import type { Api } from "./types";
 
@@ -73,7 +73,7 @@ export function draftPlan(kind: "rest" | "mcp", goal: string): Plan {
   const ramp = Math.max(1, Math.round(total * 0.25));
   const hold = Math.max(1, total - ramp);
   const maxVUs = Math.min(CAPS.maxVUs, Math.max(4, Math.ceil(peak / 2)));
-  const shards = Math.min(CAPS.maxShards, peak > 200 ? 4 : peak > 100 ? 2 : 1);
+  const shards = shardsFor(peak);
   const steps: PlanStep[] =
     kind === "rest"
       ? [

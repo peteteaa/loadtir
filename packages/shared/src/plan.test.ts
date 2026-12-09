@@ -59,12 +59,12 @@ describe("caps", () => {
   const stages = (n: number) => Array.from({ length: n }, () => ({ durationSec: 10, targetRps: 5 }));
   const steps = (n: number) => Array.from({ length: n }, (_, i) => httpStep({ id: `s${i}` }));
   it.each([
-    ["maxVUs 200", withLoad({ maxVUs: 200 }), true],
-    ["maxVUs 201", withLoad({ maxVUs: 201 }), false],
-    ["startRps 500", withLoad({ startRps: 500 }), true],
-    ["startRps 501", withLoad({ startRps: 501 }), false],
-    ["stage targetRps 500", withLoad({ stages: [{ durationSec: 10, targetRps: 500 }] }), true],
-    ["stage targetRps 501", withLoad({ stages: [{ durationSec: 10, targetRps: 501 }] }), false],
+    [`maxVUs ${CAPS.maxVUs}`, withLoad({ maxVUs: CAPS.maxVUs }), true],
+    [`maxVUs ${CAPS.maxVUs + 1}`, withLoad({ maxVUs: CAPS.maxVUs + 1 }), false],
+    [`startRps ${CAPS.maxRps}`, withLoad({ startRps: CAPS.maxRps }), true],
+    [`startRps ${CAPS.maxRps + 1}`, withLoad({ startRps: CAPS.maxRps + 1 }), false],
+    [`stage targetRps ${CAPS.maxRps}`, withLoad({ stages: [{ durationSec: 10, targetRps: CAPS.maxRps }] }), true],
+    [`stage targetRps ${CAPS.maxRps + 1}`, withLoad({ stages: [{ durationSec: 10, targetRps: CAPS.maxRps + 1 }] }), false],
     ["shards 4", restPlan({ shards: 4 }), true],
     ["shards 5", restPlan({ shards: 5 }), false],
     ["steps 20", restPlan({ steps: steps(20) }), true],
@@ -227,8 +227,10 @@ describe("rateScope perStep", () => {
     it("sizes shards and VUs for the new total", () => {
       const each = withRateScope(shared5(100), "perStep");
       expect(each.shards).toBe(shardsFor(500));
-      expect(each.shards).toBe(4);
-      expect(each.load.maxVUs).toBe(CAPS.maxVUs); // 40 × 5, capped
+      expect(each.shards).toBe(2);
+      expect(each.load.maxVUs).toBe(200); // 40 × 5
+      const big = withRateScope(shared5(100, { load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 100 }], maxVUs: 150 } }), "perStep");
+      expect(big.load.maxVUs).toBe(CAPS.maxVUs); // 150 × 5, capped
       const small = withRateScope(shared5(10, { load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 10 }], maxVUs: 2 } }), "perStep");
       expect(small.shards).toBe(1);
       expect(small.load.maxVUs).toBe(10); // 2 × 5
@@ -247,8 +249,8 @@ describe("rateScope perStep", () => {
       expect(validatePlan(shared).ok).toBe(true);
     });
     it("can go over the rps cap, which validatePlan rejects", () => {
-      const each = withRateScope(shared5(200), "perStep");
-      expect(totalPeakRps(each)).toBe(1000);
+      const each = withRateScope(shared5(250), "perStep");
+      expect(totalPeakRps(each)).toBe(1250);
       expect(validatePlan(each).ok).toBe(false);
     });
     it("leaves a plan alone when it's already in that mode", () => {
@@ -276,8 +278,8 @@ describe("rateScope perStep", () => {
     });
     it("sizes shards for the new total, counting every endpoint in per-endpoint mode", () => {
       expect(withPeakRps(ramp(), 400).shards).toBe(shardsFor(400));
-      const each = withPeakRps(ramp({ load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 20 }], maxVUs: 10, rateScope: "perStep" } }), 100);
-      expect(totalPeakRps(each)).toBe(500);
+      const each = withPeakRps(ramp({ load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 20 }], maxVUs: 10, rateScope: "perStep" } }), 200);
+      expect(totalPeakRps(each)).toBe(1000);
       expect(each.shards).toBe(4);
       expect(each.load.maxVUs).toBeGreaterThanOrEqual(4 * 5);
       expect(validatePlan(each).ok).toBe(true);
@@ -290,16 +292,16 @@ describe("rateScope perStep", () => {
       expect(withPeakRps(p, 50)).toBe(p);
     });
     it("can go over the cap, which validatePlan rejects", () => {
-      const each = withPeakRps(ramp({ load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 20 }], maxVUs: 10, rateScope: "perStep" } }), 101);
+      const each = withPeakRps(ramp({ load: { startRps: 0, stages: [{ durationSec: 10, targetRps: 20 }], maxVUs: 10, rateScope: "perStep" } }), CAPS.maxRps / 5 + 1);
       expect(validatePlan(each).ok).toBe(false);
     });
   });
 
-  it("caps the total: 5 x 120 rejected, 5 x 100 ok", () => {
-    const bad = validatePlan(perStepPlan(5, 120));
+  it("caps the total: 5 x 250 rejected, 5 x 240 ok", () => {
+    const bad = validatePlan(perStepPlan(5, 250));
     expect(bad.ok).toBe(false);
-    expect(errs(bad).join(" ")).toContain("5 endpoints × 120 rps = 600 rps total, over the 500 rps limit");
-    expect(validatePlan(perStepPlan(5, 100)).ok).toBe(true);
+    expect(errs(bad).join(" ")).toContain(`5 endpoints × 250 rps = 1250 rps total, over the ${CAPS.maxRps} rps limit`);
+    expect(validatePlan(perStepPlan(5, 240)).ok).toBe(true);
   });
 
   it("requires maxVUs >= shards x steps", () => {

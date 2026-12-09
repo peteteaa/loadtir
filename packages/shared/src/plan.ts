@@ -7,8 +7,8 @@ import { Ajv, type ErrorObject } from "ajv";
  * still can't exceed them.
  */
 export const CAPS = {
-  maxVUs: 200,
-  maxRps: 500,
+  maxVUs: 600,
+  maxRps: 1200,
   maxDurationSec: 600,
   maxShards: 4,
   maxSteps: 20,
@@ -289,8 +289,12 @@ export function totalPeakRps(plan: Pick<Plan, "load" | "steps">): number {
   return peakRps(plan) * (isPerStep(plan) ? plan.steps.length : 1);
 }
 
-/** About one k6 shard per this many rps of total peak load (the planner follows the same rule). */
-export const RPS_PER_SHARD = 125;
+/**
+ * About one k6 shard per this many rps of total peak load (the planner follows the same rule).
+ * A shard is a 1 vCPU / 2 GB Fargate task, and k6 runs this rate on one core with room to spare, so
+ * maxShards × RPS_PER_SHARD = maxRps keeps the run pipeline's four-wide shard Map unchanged.
+ */
+export const RPS_PER_SHARD = 300;
 
 /** Shards for a total peak rate: one per RPS_PER_SHARD rps, between 1 and the cap. */
 export function shardsFor(totalRps: number): number {

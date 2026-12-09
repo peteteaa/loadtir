@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_GEMINI_MODELS, DEFAULT_PLANNER_MODELS, FALLBACK_RESERVE_MS, GEMINI_TIMEOUT_MS, LlmError, LlmNotConfigured, MODEL_COOLDOWN_MS, TRUNCATED_NOTE, geminiProvider, modelsFromEnv, providerFromEnv, servingSchema } from "./llm";
-import { PLAN_SCHEMA } from "./plan";
+import { CAPS, PLAN_SCHEMA } from "./plan";
 
 describe("providerFromEnv", () => {
   it("throws LlmNotConfigured without a key", () => {
@@ -182,7 +182,7 @@ describe("geminiProvider", () => {
     // everything else is kept: string lengths, patterns, number ranges, the step union
     expect(sent).toContain('"maxLength":4000');
     expect(sent).toContain('"pattern"');
-    expect(sent).toContain('"maximum":500');
+    expect(sent).toContain(`"maximum":${CAPS.maxRps}`);
     expect(sent).toContain('"anyOf"');
     expect(config.systemInstruction).toContain('"maxItems":20');
     expect(PLAN_SCHEMA.properties.steps.maxItems).toBe(20); // the shared schema isn't mutated

@@ -30,7 +30,7 @@ Some design rules worth knowing:
 - **No NAT gateway.** Lambdas in the VPC only reach Postgres, and S3 through the free gateway endpoint. Anything that needs the internet runs outside the VPC and either invokes the in-VPC Lambdas directly or passes data through Step Functions.
 - **Plans pick paths, never hosts.** Every URL is built from the target's base URL and checked again before the run. Redirects are off, and k6 blocks private, loopback and cloud-metadata addresses, which also defeats DNS rebinding. Discovery uses an SSRF-safe fetch that applies the same rule.
 - **Exact percentiles across shards.** Each shard counts requests into fixed latency buckets (5 ms … 10 s, plus an overflow bucket). The merge sums the counts, and p50/p95/p99 are interpolated within a bucket.
-- **Per-user caps.** 200 VUs, 500 rps, 10 minutes and 4 shards per plan; 1 active run, 20 runs and 30 tests per day; 25 targets.
+- **Per-user caps.** 600 VUs, 1200 rps, 10 minutes and 4 shards per plan; 1 active run, 20 runs and 30 tests per day; 25 targets.
 - **Open sign-up for the testing phase.** Cognito handles sign-up with email verification. There's no admin approval, and users only ever see their own rows.
 
 ## Repo layout

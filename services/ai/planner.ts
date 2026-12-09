@@ -1,7 +1,7 @@
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { PlannerInput, PlannerResult } from "@lt/shared/contracts";
 import { providerFromEnv, type LlmProvider } from "@lt/shared/llm";
-import { CAPS, PLAN_SCHEMA, planNeedsToken, validatePlan, type Plan, type PlanAuth } from "@lt/shared/plan";
+import { CAPS, PLAN_SCHEMA, RPS_PER_SHARD, planNeedsToken, validatePlan, type Plan, type PlanAuth } from "@lt/shared/plan";
 import type { DocEndpoint, DocMethod } from "./discovery-doc";
 import type { DiscoveryDoc } from "./discovery-doc";
 import { planInvalid } from "./errors";
@@ -33,8 +33,8 @@ Rules:
 - By default "load" rps is the TOTAL across all steps, split evenly between the steps (each step gets rate / number of steps). If the goal asks for a rate on each endpoint (for example "100 rps per endpoint" or "each endpoint at 50 rps"), set "load.rateScope": "perStep": every step then gets the full rate on its own. In that mode the total (rate × number of steps) must stay within the rps limit. Otherwise leave "rateScope" out.
 - Load stages ramp up to the goal's target rate and then hold it. Stay within the hard limits below.
 - Hard limits: at most ${CAPS.maxRps} rps, ${CAPS.maxVUs} VUs, ${CAPS.maxDurationSec} seconds total, ${CAPS.maxShards} shards, ${CAPS.maxSteps} steps, ${CAPS.maxStages} stages.
-- If the goal asks for more than these limits allow (for example 500 rps on each of 20 endpoints), scale it down to the most that fits instead of going over, and say in "notes" what the goal asked for, what the plan uses instead, and that the limit is why.
-- "shards": about 1 per 125 rps of total peak load (the rate, times the number of steps when "rateScope" is "perStep"), at least 1, at most ${CAPS.maxShards}. "maxVUs" must be at least "shards"; with "rateScope": "perStep" it must be at least shards × number of steps.
+- If the goal asks for more than these limits allow (for example 1000 rps on each of 20 endpoints), scale it down to the most that fits instead of going over, and say in "notes" what the goal asked for, what the plan uses instead, and that the limit is why.
+- "shards": about 1 per ${RPS_PER_SHARD} rps of total peak load (the rate, times the number of steps when "rateScope" is "perStep"), at least 1, at most ${CAPS.maxShards}. "maxVUs" must be at least "shards"; with "rateScope": "perStep" it must be at least shards × number of steps.
 - "title" is short (a few words). Use "notes" for brief assumptions.`;
 
 export type GoalEndpoint = { method: HttpMethod; path: string };
