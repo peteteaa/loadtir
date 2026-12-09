@@ -73,6 +73,17 @@ function normalizeServerPath(raw: string, variables?: unknown): string {
 const AUTH_MAX = 5;
 const AUTH_CHARS = 160;
 
+/**
+ * The fixed word a header API key's value starts with, when the scheme's description spells it out:
+ * QuickPizza's says 'Authorization token header with format "Token {16 chars}"', so "Token ".
+ * Basic is left out: its value is base64 of user:password, which one typed-in token can't stand for.
+ */
+export function valuePrefix(description: unknown): string | null {
+  if (typeof description !== "string") return null;
+  const m = /\b(Bearer|Token|Bot|JWT|ApiKey|Api-Key)\s*[{<]/i.exec(description.slice(0, 500));
+  return m ? `${m[1]} ` : null;
+}
+
 export function normalizeOpenApi(spec: unknown): NormalizedSpec | null {
   if (!isObj(spec) || !isObj(spec.paths)) return null;
   const root = spec;
@@ -156,7 +167,9 @@ export function normalizeOpenApi(spec: unknown): NormalizedSpec | null {
       const n = typeof def.name === "string" ? def.name : name;
       if (def.in === "query") return `API key in query parameter "${n}"`;
       if (def.in === "cookie") return `API key in cookie "${n}"`;
-      return `API key in header "${n}"`;
+      // The planner reads `sent as "<prefix><token>"` back (planner.ts tokenSlots).
+      const prefix = valuePrefix(def.description);
+      return `API key in header "${n}"${prefix ? `, sent as "${prefix}<token>"` : ""}`;
     }
     if (type === "basic") return "Authorization: Basic <base64 user:password>";
     if (type === "http") {

@@ -4,7 +4,7 @@ import type { PlannerInput } from "@lt/shared/contracts";
 import { LlmNotConfigured, providerFromEnv, type LlmProvider } from "@lt/shared/llm";
 import { CAPS, PLAN_SCHEMA } from "@lt/shared/plan";
 import type { DiscoveryDoc, DocEndpoint } from "./discovery-doc";
-import { buildPrompt, checkAgainstDiscovery, goalEndpoints, makeHandler, settleTokenRequest, specLoginEndpoint } from "./planner";
+import { buildPrompt, checkAgainstDiscovery, goalEndpoints, makeHandler, settleStepAuth, settleTokenRequest, specLoginEndpoint, tokenSlots } from "./planner";
 import type { Plan } from "@lt/shared/plan";
 
 const restDoc: DiscoveryDoc = {
@@ -260,11 +260,11 @@ describe("planner", () => {
         const wrong = { method: "POST", path: "/api/csrf-token", tokenField: "csrf" };
         expect(settleTokenRequest(needsToken({ instructions: "i", tokenRequest: wrong }), pizzaDoc).auth!.tokenRequest).toEqual({ ...login, tokenField: "csrf" });
       });
-      it("removes the tokenRequest when the spec has no login endpoint, or the plan needs no token", () => {
+      it("removes the tokenRequest when the spec has no login endpoint, and all of auth when no step uses a token", () => {
         const p = needsToken({ instructions: "Use the api_key.", tokenRequest: { method: "GET", path: "/user/login", tokenField: "token" } });
         expect(settleTokenRequest(p, restDoc).auth).toEqual({ instructions: "Use the api_key." });
         const noToken = { ...goodRest, auth: { instructions: "i", tokenRequest: login } } as unknown as Plan;
-        expect(settleTokenRequest(noToken, pizzaDoc).auth).toEqual({ instructions: "i" });
+        expect(settleTokenRequest(noToken, pizzaDoc)).not.toHaveProperty("auth");
       });
       it("accepts a plan whose invented login route isn't in the spec, minus the curl, instead of failing it", async () => {
         const invented = { ...needsToken({ instructions: "i", tokenRequest: { method: "POST", path: "/auth/login", tokenField: "token" } }) };
@@ -273,6 +273,71 @@ describe("planner", () => {
         const out = await s.handler(input("rest"));
         expect(out.attempts).toBe(1);
         expect(out.plan.auth).toEqual({ instructions: "i" });
+      });
+    });
+
+    describe("settleStepAuth puts {{token}} where each endpoint needs it", () => {
+      const ep = (method: "GET" | "POST", path: string, auth: string[] | null, extra: Partial<DocEndpoint> = {}): DocEndpoint => ({
+        method, path, summary: null, parameters: [], requestBody: null, auth, ...extra,
+      });
+      const KEY = 'API key in header "X-API-Key"';
+      const BEARER = "Authorization: Bearer <token>";
+      const doc = (...endpoints: DocEndpoint[]): DiscoveryDoc => ({ ...restDoc, endpoints });
+      const get = (id: string, path: string, extra: Record<string, unknown> = {}) => ({ id, kind: "http", method: "GET", path, weight: 1, ...extra });
+      const p = (steps: unknown[], auth?: object) => ({ ...plan(steps), ...(auth ? { auth } : {}) }) as unknown as Plan;
+
+      it("reads the slots one token can fill", () => {
+        expect(tokenSlots(['API key in header "Authorization", sent as "Token <token>"'])).toEqual([{ in: "header", name: "Authorization", value: "Token {{token}}" }]);
+        expect(tokenSlots([KEY, 'API key in query parameter "api_key"', BEARER, "OAuth2 access token (Authorization: Bearer <token>)"])).toEqual([
+          { in: "header", name: "X-API-Key", value: "{{token}}" },
+          { in: "query", name: "api_key", value: "{{token}}" },
+          { in: "header", name: "Authorization", value: "Bearer {{token}}" },
+          { in: "header", name: "Authorization", value: "Bearer {{token}}" },
+        ]);
+        expect(tokenSlots([`${KEY} + ${BEARER}`, 'API key in cookie "sid"', "Authorization: Basic <base64 user:password>"])).toEqual([]);
+        expect(tokenSlots(null)).toEqual([]);
+      });
+
+      it("fills steps the model left without the token, using the format the spec gives", () => {
+        const d = doc(ep("GET", "/api/doughs", ['API key in header "Authorization", sent as "Token <token>"']), ep("GET", "/api/quotes", ['API key in header "Authorization", sent as "Token <token>"']));
+        const out = settleStepAuth(p([get("d", "/api/doughs"), get("q", "/api/quotes", { headers: { authorization: "x" } })], { instructions: "Authorization: {{token}}" }), d);
+        expect(out.steps.map((s) => (s.kind === "http" ? s.headers : null))).toEqual([{ Authorization: "Token {{token}}" }, { Authorization: "Token {{token}}" }]);
+        expect(out.auth!.instructions).toBe('This API wants a token in the "Authorization" header, sent as "Token <token>". Enter only the token: LoadTester adds "Token".');
+      });
+
+      it("keeps to the slot the plan already uses, and its instructions", () => {
+        const d = doc(ep("GET", "/a", [KEY]), ep("GET", "/b", [BEARER, KEY]), ep("GET", "/c", [BEARER]));
+        const out = settleStepAuth(p([get("a", "/a", { headers: { "x-api-key": "{{token}}" } }), get("b", "/b"), get("c", "/c")], { instructions: "mine" }), d);
+        const headers = out.steps.map((s) => (s.kind === "http" ? s.headers : null));
+        expect(headers).toEqual([{ "x-api-key": "{{token}}" }, { "x-api-key": "{{token}}" }, undefined]); // /c only takes Bearer
+        expect(out.auth!.instructions).toBe("mine");
+      });
+
+      it("picks the slot most steps accept when none is used yet, including query parameters", () => {
+        const d = doc(ep("GET", "/a", ['API key in query parameter "key"']), ep("GET", "/b", ['API key in query parameter "key"', BEARER]), ep("GET", "/c", [BEARER]));
+        const out = settleStepAuth(p([get("a", "/a"), get("b", "/b"), get("c", "/c")]), d);
+        expect(out.steps.map((s) => (s.kind === "http" ? s.query : null))).toEqual([{ key: "{{token}}" }, { key: "{{token}}" }, undefined]);
+        expect(out.auth!.instructions).toBe('This API wants a token in the "key" query parameter.');
+      });
+
+      it("leaves a plan alone when its endpoints need no token, or only ones it can't fill", () => {
+        const open = p([get("p", "/products")]);
+        expect(settleStepAuth(open, restDoc)).toBe(open);
+        const basic = p([get("a", "/a")]);
+        expect(settleStepAuth(basic, doc(ep("GET", "/a", ["Authorization: Basic <base64 user:password>"])))).toBe(basic);
+      });
+
+      it("end to end: a QuickPizza plan without headers comes back with them and the token curl", async () => {
+        const fmt = ['API key in header "Authorization", sent as "Token <token>"'];
+        const pizza = doc(
+          ep("GET", "/api/doughs", fmt),
+          ep("GET", "/api/quotes", fmt),
+          ep("POST", "/api/users/token/login", fmt, { requestBody: { contentType: "application/json", json: true, example: { username: "u", password: "p" } } }),
+        );
+        const lite = { ...plan([get("d", "/api/doughs"), get("q", "/api/quotes")]), auth: { instructions: "Include the Authorization header with {{token}}." } };
+        const out = await setup(pizza, [lite]).handler(input("rest"));
+        expect(out.plan.steps.every((s) => s.kind === "http" && s.headers?.Authorization === "Token {{token}}")).toBe(true);
+        expect(out.plan.auth!.tokenRequest).toEqual({ method: "POST", path: "/api/users/token/login", body: { username: "<USERNAME>", password: "<PASSWORD>" }, tokenField: "token" });
       });
     });
 

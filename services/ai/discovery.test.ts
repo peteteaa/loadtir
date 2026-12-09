@@ -385,6 +385,14 @@ describe("auth requirements", () => {
     expect(authOf(withSec([{ o: ["r"] }]))).toEqual(["OAuth2 access token (Authorization: Bearer <token>)"]);
     expect(authOf(withSec([{ nope: [] }]))).toEqual(['"nope" credentials (scheme not described in the spec)']);
   });
+  it("adds the value format a header key's description spells out", () => {
+    const sec = (description: string) =>
+      authOf(oas({ security: [{ t: [] }], components: { securitySchemes: { t: { type: "apiKey", in: "header", name: "Authorization", description } } } }));
+    expect(sec('Authorization token header with format "Token {16 chars}"')).toEqual(['API key in header "Authorization", sent as "Token <token>"']);
+    expect(sec("Send Bearer <your JWT>")).toEqual(['API key in header "Authorization", sent as "Bearer <token>"']);
+    expect(sec("Your API key")).toEqual(['API key in header "Authorization"']);
+    expect(sec("Basic <base64>")).toEqual(['API key in header "Authorization"']);
+  });
   it("Swagger 2 basic and apiKey", () => {
     const base = { swagger: "2.0", paths: { "/a": { get: {} } }, securityDefinitions: { bs: { type: "basic" }, ak: { type: "apiKey", in: "query", name: "t" } } };
     expect(authOf({ ...base, security: [{ bs: [] }] })).toEqual(["Authorization: Basic <base64 user:password>"]);

@@ -1,7 +1,7 @@
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { PlannerInput, PlannerResult } from "@lt/shared/contracts";
 import { providerFromEnv, type LlmProvider } from "@lt/shared/llm";
-import { CAPS, PLAN_SCHEMA, RPS_PER_SHARD, planNeedsToken, validatePlan, type Plan, type PlanAuth } from "@lt/shared/plan";
+import { CAPS, PLAN_SCHEMA, RPS_PER_SHARD, TOKEN_PLACEHOLDER, planNeedsToken, validatePlan, type HttpStep, type Plan, type PlanAuth } from "@lt/shared/plan";
 import type { DocEndpoint, DocMethod } from "./discovery-doc";
 import type { DiscoveryDoc } from "./discovery-doc";
 import { planInvalid } from "./errors";
@@ -89,14 +89,18 @@ function pathMatches(template: string, path: string): boolean {
   return t.every((seg, i) => (/^\{[^}]+\}$/.test(seg) ? p[i] !== "" : seg === p[i]));
 }
 
+/** The discovery endpoints (and goal-named requests) a concrete METHOD /path matches. */
+function endpointsFor<E extends GoalEndpoint>(endpoints: readonly E[], method: string, rawPath: string): E[] {
+  const trim = (x: string) => x.replace(/(.)\/+$/, "$1");
+  const path = trim(rawPath.split(/[?#]/)[0]!);
+  return endpoints.filter((e) => e.method === method && pathMatches(trim(e.path), path));
+}
+
 /** Cross-check a schema-valid plan against what discovery found. */
 export function checkAgainstDiscovery(plan: Plan, doc: DiscoveryDoc, extra: GoalEndpoint[] = []): string[] {
   const errors: string[] = [];
-  const trim = (x: string) => x.replace(/(.)\/+$/, "$1");
-  const find = (method: string, rawPath: string) => {
-    const path = rawPath.split(/[?#]/)[0]!.replace(/(.)\/+$/, "$1");
-    return [...(doc.endpoints ?? []), ...extra].filter((e) => e.method === method && pathMatches(trim(e.path), path));
-  };
+  const all: GoalEndpoint[] = [...(doc.endpoints ?? []), ...extra];
+  const find = (method: string, rawPath: string) => endpointsFor(all, method, rawPath);
   const tr = plan.auth?.tokenRequest;
   if (tr && find(tr.method, tr.path).length === 0) {
     errors.push(`/auth/tokenRequest: ${tr.method} ${tr.path} isn't in the discovery data or the goal`);
@@ -118,6 +122,95 @@ export function checkAgainstDiscovery(plan: Plan, doc: DiscoveryDoc, extra: Goal
     }
   });
   return errors;
+}
+
+/** Where one token goes for an endpoint: a header or query parameter, and the value around {{token}}. */
+export interface TokenSlot {
+  in: "header" | "query";
+  name: string;
+  value: string;
+}
+
+/**
+ * The ways an endpoint takes a single token, read from discovery's `auth` strings (openapi.ts
+ * describeScheme writes them). Alternatives that need two credentials (" + "), a cookie or Basic
+ * credentials can't be filled with one typed-in token, so they're skipped.
+ */
+export function tokenSlots(auth: readonly string[] | null | undefined): TokenSlot[] {
+  const out: TokenSlot[] = [];
+  for (const a of auth ?? []) {
+    if (a.includes(" + ")) continue;
+    const header = /^API key in header "([^"]+)"(?:, sent as "([^"<]*)<token>")?/.exec(a);
+    if (header) {
+      out.push({ in: "header", name: header[1]!, value: `${header[2] ?? ""}${TOKEN_PLACEHOLDER}` });
+      continue;
+    }
+    const query = /^API key in query parameter "([^"]+)"/.exec(a);
+    if (query) out.push({ in: "query", name: query[1]!, value: TOKEN_PLACEHOLDER });
+    else if (a.includes("Authorization: Bearer <token>")) out.push({ in: "header", name: "Authorization", value: `Bearer ${TOKEN_PLACEHOLDER}` });
+  }
+  return out;
+}
+
+const slotKey = (s: Pick<TokenSlot, "in" | "name">) => `${s.in}:${s.in === "header" ? s.name.toLowerCase() : s.name}`;
+
+/** The header or query parameter a step already puts {{token}} in. */
+function usedSlot(step: HttpStep): TokenSlot | null {
+  for (const [name, value] of Object.entries(step.headers ?? {})) if (value.includes(TOKEN_PLACEHOLDER)) return { in: "header", name, value };
+  for (const [name, value] of Object.entries(step.query ?? {})) if (value.includes(TOKEN_PLACEHOLDER)) return { in: "query", name, value };
+  return null;
+}
+
+/**
+ * Puts {{token}} on every step whose endpoint needs it, whatever the model wrote. Flash-Lite, the
+ * fallback when Flash is overloaded, often describes the token in auth.instructions but leaves it off
+ * the steps (QuickPizza, 2026-12-09), and with no step using it the token curl disappeared too.
+ *
+ * One token can't serve two schemes, so the plan uses one slot: the one its steps already use, or else
+ * the one most of its steps' endpoints accept. Steps whose endpoint takes only another scheme are left
+ * as they are. Instructions are rewritten only when no step had a token, since the model's then
+ * described a header it never used.
+ */
+export function settleStepAuth(plan: Plan, doc: DiscoveryDoc): Plan {
+  const endpoints = doc.endpoints ?? [];
+  const slotsOf = plan.steps.map((s) => (s.kind === "http" ? endpointsFor(endpoints, s.method, s.path).flatMap((e) => tokenSlots(e.auth)) : []));
+
+  let found: TokenSlot | null = null;
+  for (const s of plan.steps) if (!found && s.kind === "http") found = usedSlot(s);
+  const hadToken = found !== null;
+  if (!found) {
+    const counts = new Map<string, { slot: TokenSlot; n: number }>();
+    for (const list of slotsOf) {
+      for (const key of new Set(list.map(slotKey))) {
+        const c = counts.get(key);
+        if (c) c.n++;
+        else counts.set(key, { slot: list.find((x) => slotKey(x) === key)!, n: 1 });
+      }
+    }
+    for (const c of counts.values()) if (!found || c.n > counts.get(slotKey(found))!.n) found = c.slot;
+  }
+  if (!found) return plan;
+  const slot = found;
+
+  let filled = 0;
+  const steps = plan.steps.map((s, i) => {
+    if (s.kind !== "http" || usedSlot(s) || !slotsOf[i]!.some((x) => slotKey(x) === slotKey(slot))) return s;
+    filled++;
+    if (slot.in === "query") return { ...s, query: { ...s.query, [slot.name]: slot.value } };
+    const headers = Object.fromEntries(Object.entries(s.headers ?? {}).filter(([n]) => n.toLowerCase() !== slot.name.toLowerCase()));
+    return { ...s, headers: { ...headers, [slot.name]: slot.value } };
+  });
+  if (filled === 0) return plan;
+
+  const where = slot.in === "header" ? `the "${slot.name}" header` : `the "${slot.name}" query parameter`;
+  const prefix = slot.value.slice(0, slot.value.indexOf(TOKEN_PLACEHOLDER));
+  const instructions =
+    hadToken && plan.auth?.instructions
+      ? plan.auth.instructions
+      : `This API wants a token in ${where}${prefix ? `, sent as "${prefix}<token>". Enter only the token: LoadTester adds "${prefix.trim()}"` : ""}.`;
+  const settled: Plan = { ...plan, steps, auth: { ...plan.auth, instructions } };
+  // Spec names are outside input: if one doesn't fit the plan schema, keep the model's plan.
+  return validatePlan(settled, { targetKind: plan.targetKind }).ok ? settled : plan;
 }
 
 const LOGIN_WORD = /(^|[/_-])(login|log-in|signin|sign-in|sign_in|token|tokens)([/_-]|$)/i;
@@ -155,7 +248,8 @@ function placeholderBody(example: unknown): Record<string, string> | undefined {
  * The token curl in the web app is built from `auth.tokenRequest`, so it shows only when the spec has
  * a login endpoint. This makes that true whatever the model wrote: it keeps the model's tokenRequest
  * when it names the spec's login endpoint, builds one from the spec when the model left it out or
- * named another route, and removes it when the plan needs no token or the spec has no login endpoint.
+ * named another route, and removes it when the spec has no login endpoint. A plan whose steps use no
+ * token loses `auth` altogether. Run it after settleStepAuth, which decides which steps use the token.
  */
 export function settleTokenRequest(plan: Plan, doc: DiscoveryDoc): Plan {
   const withoutTokenRequest = (): Plan => {
@@ -164,7 +258,13 @@ export function settleTokenRequest(plan: Plan, doc: DiscoveryDoc): Plan {
     delete auth.tokenRequest;
     return { ...plan, auth };
   };
-  const login = planNeedsToken(plan) ? specLoginEndpoint(doc) : null;
+  if (!planNeedsToken(plan)) {
+    // A note about a token no step sends only confuses: the page would show it with no token field.
+    if (!plan.auth) return plan;
+    const { auth: _unused, ...rest } = plan;
+    return rest;
+  }
+  const login = specLoginEndpoint(doc);
   const current = plan.auth?.tokenRequest;
   if (!login) return withoutTokenRequest();
   const trim = (p: string) => p.split(/[?#]/)[0]!.replace(/(.)\/+$/, "$1");
@@ -210,7 +310,7 @@ export function makeHandler(deps: () => PlannerDeps) {
         errors = v.errors;
         continue;
       }
-      const settled = settleTokenRequest(v.plan, doc);
+      const settled = settleTokenRequest(settleStepAuth(v.plan, doc), doc);
       errors = checkAgainstDiscovery(settled, doc, named);
       if (errors.length === 0) return { plan: settled, attempts: attempt };
     }
